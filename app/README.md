@@ -209,7 +209,11 @@ olympus reg dump 0x20000808 29
 On Ibex, `olympus loader` enters the Olympus bootloader from the running USB shell.
 Entry takes five seconds and pauses GreenPAK button polling. Olympus stays
 in the loader with touch input suspended. Repeating the command reads the live
-loader identity (`0488:d0c1`). Use `power reboot` to resume touch measurements.
+loader identity (`0488:d0c1`).
+
+`olympus reset` resets just the touch controller and prints the HID identity it
+finds. When the CustomMeas application starts (`0488:1015`), the driver reapplies
+its configuration and resumes touch measurements. The Ibex USB shell stays connected.
 
 ## Radio
 

@@ -56,6 +56,10 @@ LOG_MODULE_REGISTER(olympus);
 #define OLYMPUS_LOADER_PRODUCT_ID 0xd0c1
 #define OLYMPUS_APPLICATION_PRODUCT_ID 0x1015
 #define OLYMPUS_FRAME_STALE_MS 500
+#define OLYMPUS_THREAD_STACK_SIZE 2048
+#define OLYMPUS_THREAD_PRIORITY 9
+#define OLYMPUS_BUS_ACQUIRE_TIMEOUT_MS 500
+#define OLYMPUS_PROBE_TIMEOUT_MS 40
 /* A 4.1-second hold still booted CustomMeas 0.16 on Ibex. */
 #define LOADER_SELECT_HOLD_MS 5000
 #define LOADER_WATCHDOG_FEED_MS 250
@@ -90,8 +94,6 @@ static bool olympus_report_valid;
 static struct olympus_debug_snapshot olympus_debug;
 static uint32_t olympus_frame_count;
 static int64_t olympus_last_valid_frame_ms;
-static struct k_thread olympus_thread;
-static K_THREAD_STACK_DEFINE(olympus_thread_stack, 2048);
 
 struct olympus_pad_state
 {
@@ -1007,12 +1009,14 @@ static void olympus_thread_entry(void *unused1, void *unused2, void *unused3)
 
 	for(;;)
 	{
-		(void)k_sem_take(&olympus_irq_sem, K_MSEC(20));
+		k_timeout_t timeout =
+		    atomic_get(&olympus_mode) == OLYMPUS_MEASURING ? K_MSEC(20) : K_FOREVER;
+		(void)k_sem_take(&olympus_irq_sem, timeout);
 		k_mutex_lock(&olympus_io_mutex, K_FOREVER);
 		if(atomic_get(&olympus_mode) != OLYMPUS_MEASURING)
 		{
 			k_mutex_unlock(&olympus_io_mutex);
-			return;
+			continue;
 		}
 		if(gpio_pin_get_dt(&olympus_irq) > 0)
 		{
@@ -1044,6 +1048,9 @@ static void olympus_thread_entry(void *unused1, void *unused2, void *unused3)
 		k_mutex_unlock(&olympus_io_mutex);
 	}
 }
+
+K_THREAD_DEFINE(olympus, OLYMPUS_THREAD_STACK_SIZE, olympus_thread_entry, NULL, NULL, NULL,
+                OLYMPUS_THREAD_PRIORITY, K_FP_REGS, 0);
 
 static int olympus_release_reset(void)
 {
@@ -1084,7 +1091,18 @@ static int assert_loader_select(void)
 	return err ? err : check_loader_select(true);
 }
 
-static int reset_into_loader(void)
+static int release_loader_select(void)
+{
+	int err = gpio_pin_configure_dt(&loader_select, GPIO_INPUT);
+	if(err)
+	{
+		return err;
+	}
+	k_busy_wait(10);
+	return check_loader_select(false);
+}
+
+static int reset_touch_controller(bool select_loader)
 {
 	/* Olympus may stretch SCL, so assert reset before checking the clock. */
 	int err = gpio_pin_configure_dt(&olympus_reset, GPIO_OUTPUT_ACTIVE);
@@ -1092,11 +1110,16 @@ static int reset_into_loader(void)
 	{
 		return err;
 	}
-	int select_err = assert_loader_select();
+	int select_err = select_loader ? assert_loader_select() : release_loader_select();
 	err = olympus_release_reset();
 	if(select_err || err)
 	{
 		return select_err ? select_err : err;
+	}
+	if(!select_loader)
+	{
+		k_msleep(12);
+		return 0;
 	}
 
 	/* Olympus samples ICIO4 after reset. The resident Ibex watchdog is already running. */
@@ -1113,7 +1136,7 @@ static int reset_into_loader(void)
 	return 0;
 }
 
-static int reset_with_twim_suspended(void)
+static int reset_with_twim_suspended(bool select_loader)
 {
 	int resume_err;
 	int err = pm_device_action_run(olympus_i2c.bus, PM_DEVICE_ACTION_SUSPEND);
@@ -1128,17 +1151,12 @@ static int reset_with_twim_suspended(void)
 		{
 			goto resume;
 		}
-		atomic_set(&olympus_mode, OLYMPUS_OFFLINE);
-		olympus_invalidate_report();
 	}
-	err = reset_into_loader();
+	atomic_set(&olympus_mode, OLYMPUS_OFFLINE);
+	olympus_invalidate_report();
+	err = reset_touch_controller(select_loader);
 	/* Release the open-drain output before restoring TWIM pinctrl, including on failure. */
-	int release_err = gpio_pin_configure_dt(&loader_select, GPIO_INPUT);
-	if(!release_err)
-	{
-		k_busy_wait(10);
-		release_err = check_loader_select(false);
-	}
+	int release_err = release_loader_select();
 	if(!err)
 	{
 		err = release_err;
@@ -1156,7 +1174,7 @@ resume:
 I2C_DT_IODEV_DEFINE(loader_iodev, OLYMPUS_NODE);
 RTIO_DEFINE(loader_rtio, 1, 1);
 
-static int reset_on_idle_bus(void)
+static int reset_on_idle_bus(bool select_loader)
 {
 	/* A timed-out AWAIT was signaled to skip itself when it reaches the front.
 	 * Reap its completion before reusing the private queue on a retry. */
@@ -1182,7 +1200,7 @@ static int reset_on_idle_bus(void)
 		rtio_sqe_drop_all(&loader_rtio);
 		return submit_err;
 	}
-	k_timepoint_t deadline = sys_timepoint_calc(K_MSEC(500));
+	k_timepoint_t deadline = sys_timepoint_calc(K_MSEC(OLYMPUS_BUS_ACQUIRE_TIMEOUT_MS));
 	while(!atomic_get(&hold->await.ok))
 	{
 		if(rtio_cqe_copy_out(&loader_rtio, &completion, 1, K_NO_WAIT))
@@ -1197,36 +1215,33 @@ static int reset_on_idle_bus(void)
 		}
 		k_msleep(1);
 	}
-	int err = reset_with_twim_suspended();
+	int err = reset_with_twim_suspended(select_loader);
 	rtio_sqe_signal(hold);
 	rtio_cqe_copy_out(&loader_rtio, &completion, 1, K_FOREVER);
 	return err ? err : completion.result;
 }
 #else
-static int reset_on_idle_bus(void)
+static int reset_on_idle_bus(bool select_loader)
 {
-	int err = i2c_nrfx_twim_exclusive_access_acquire(olympus_i2c.bus, K_MSEC(500));
+	int err = i2c_nrfx_twim_exclusive_access_acquire(olympus_i2c.bus,
+	                                                 K_MSEC(OLYMPUS_BUS_ACQUIRE_TIMEOUT_MS));
 	if(err)
 	{
 		return err;
 	}
-	err = reset_with_twim_suspended();
+	err = reset_with_twim_suspended(select_loader);
 	i2c_nrfx_twim_exclusive_access_release(olympus_i2c.bus);
 	return err;
 }
 #endif
 
-static int verify_loader(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE])
+static int wait_for_product_id(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE])
 {
-	int64_t deadline = k_uptime_get() + 40;
+	k_timepoint_t deadline = sys_timepoint_calc(K_MSEC(OLYMPUS_PROBE_TIMEOUT_MS));
 	for(;;)
 	{
 		int product = olympus_read_product_id(descriptor);
-		if(product >= 0)
-		{
-			return product == OLYMPUS_LOADER_PRODUCT_ID ? 0 : -ENODEV;
-		}
-		if(k_uptime_get() >= deadline)
+		if(product >= 0 || sys_timepoint_expired(deadline))
 		{
 			return product;
 		}
@@ -1234,73 +1249,71 @@ static int verify_loader(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE])
 	}
 }
 
-int olympus_enter_loader(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE])
+static int reset_on_shared_bus(bool select_loader)
 {
 	if(!i2c_is_ready_dt(&olympus_i2c) ||
+	   !gpio_is_ready_dt(&olympus_irq) ||
 	   !gpio_is_ready_dt(&loader_select) ||
 	   !gpio_is_ready_dt(&olympus_reset) ||
 	   !device_is_ready(greenpak))
 	{
 		return -ENODEV;
 	}
+	/* Drain the GreenPAK poll before reserving the bus so the workqueue can service USB. */
+	int err = pm_device_action_run(greenpak, PM_DEVICE_ACTION_SUSPEND);
+	if(err)
+	{
+		return err;
+	}
+	err = reset_on_idle_bus(select_loader);
+	int resume_err = pm_device_action_run(greenpak, PM_DEVICE_ACTION_RESUME);
+	if(resume_err)
+	{
+		LOG_ERR("failed to resume GreenPAK: %d", resume_err);
+	}
+	return err ? err : resume_err;
+}
+
+int olympus_enter_loader(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE])
+{
 	int err = 0;
 	k_mutex_lock(&olympus_io_mutex, K_FOREVER);
 	if(atomic_get(&olympus_mode) != OLYMPUS_IN_LOADER)
 	{
-		/* Drain its poll before reserving the bus so the workqueue can
-		 * keep servicing USB while SCL is low. */
-		err = pm_device_action_run(greenpak, PM_DEVICE_ACTION_SUSPEND);
-		if(!err)
-		{
-			err = reset_on_idle_bus();
-			int resume_err = pm_device_action_run(greenpak, PM_DEVICE_ACTION_RESUME);
-			if(resume_err)
-			{
-				err = resume_err;
-			}
-		}
+		err = reset_on_shared_bus(true);
 	}
 	if(!err)
 	{
-		err = verify_loader(descriptor);
-		if(!err)
+		int product = wait_for_product_id(descriptor);
+		if(product == OLYMPUS_LOADER_PRODUCT_ID)
 		{
 			atomic_set(&olympus_mode, OLYMPUS_IN_LOADER);
+		}
+		else
+		{
+			atomic_set(&olympus_mode, OLYMPUS_OFFLINE);
+			err = product < 0 ? product : -ENODEV;
 		}
 	}
 	k_mutex_unlock(&olympus_io_mutex);
 	return err;
 }
 
-static int olympus_start_measurements(void)
+static int reset_and_probe_locked(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE])
 {
-	uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE];
-	int err;
+	static bool irq_registered;
 
-	if(!i2c_is_ready_dt(&olympus_i2c) ||
-	   !gpio_is_ready_dt(&olympus_irq) ||
-	   !gpio_is_ready_dt(&olympus_reset))
-	{
-		return -ENODEV;
-	}
-
-	err = gpio_pin_configure_dt(&olympus_reset, GPIO_OUTPUT_ACTIVE);
+	int err = reset_on_shared_bus(false);
 	if(err)
 	{
 		return err;
 	}
-	err = olympus_release_reset();
-	if(err)
-	{
-		return err;
-	}
-	k_msleep(12);
 	err = gpio_pin_configure_dt(&olympus_irq, GPIO_INPUT);
 	if(err)
 	{
 		return err;
 	}
-	int product = olympus_read_product_id(descriptor);
+	int product = wait_for_product_id(descriptor);
 	if(product < 0)
 	{
 		return product;
@@ -1318,32 +1331,42 @@ static int olympus_start_measurements(void)
 		return err;
 	}
 
-	gpio_init_callback(&olympus_irq_callback, olympus_irq_changed, BIT(olympus_irq.pin));
-	err = gpio_add_callback(olympus_irq.port, &olympus_irq_callback);
-	if(err)
+	if(!irq_registered)
 	{
-		return err;
+		gpio_init_callback(&olympus_irq_callback, olympus_irq_changed, BIT(olympus_irq.pin));
+		err = gpio_add_callback(olympus_irq.port, &olympus_irq_callback);
+		if(err)
+		{
+			return err;
+		}
+		irq_registered = true;
 	}
 	err = gpio_pin_interrupt_configure_dt(&olympus_irq, GPIO_INT_EDGE_TO_ACTIVE);
 	if(err)
 	{
-		(void)gpio_remove_callback(olympus_irq.port, &olympus_irq_callback);
 		return err;
 	}
 
-	k_thread_create(&olympus_thread, olympus_thread_stack,
-	                K_THREAD_STACK_SIZEOF(olympus_thread_stack), olympus_thread_entry, NULL, NULL,
-	                NULL, 9, 0, K_NO_WAIT);
-	k_thread_name_set(&olympus_thread, "olympus");
 	atomic_set(&olympus_mode, OLYMPUS_MEASURING);
+	k_sem_give(&olympus_irq_sem);
 	LOG_INF("Olympus configured at I2C address 0x%02x", olympus_i2c.addr);
 	return 0;
 }
 
 int olympus_init(void)
 {
+	uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE];
+
 	k_mutex_lock(&olympus_io_mutex, K_FOREVER);
-	int err = atomic_get(&olympus_mode) == OLYMPUS_OFFLINE ? olympus_start_measurements() : 0;
+	int err = atomic_get(&olympus_mode) == OLYMPUS_OFFLINE ? reset_and_probe_locked(descriptor) : 0;
+	k_mutex_unlock(&olympus_io_mutex);
+	return err;
+}
+
+int olympus_reset_and_probe(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE])
+{
+	k_mutex_lock(&olympus_io_mutex, K_FOREVER);
+	int err = reset_and_probe_locked(descriptor);
 	k_mutex_unlock(&olympus_io_mutex);
 	return err;
 }

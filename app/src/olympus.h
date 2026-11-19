@@ -44,6 +44,7 @@ struct olympus_debug_snapshot
 
 int olympus_init(void);
 int olympus_enter_loader(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE]);
+int olympus_reset_and_probe(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE]);
 void olympus_read_report(struct controller_report *report);
 void olympus_get_debug_snapshot(struct olympus_debug_snapshot *snapshot);
 int olympus_read_descriptor(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE]);

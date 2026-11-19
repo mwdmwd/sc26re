@@ -677,6 +677,15 @@ static int cmd_olympus_status(const struct shell *shell, size_t argc, char **arg
 	return 0;
 }
 
+static void print_olympus_identity(const struct shell *shell, const char *prefix,
+                                   const uint8_t *descriptor)
+{
+	shell_print(shell, "%svendor=%04x product=%04x version=%04x", prefix,
+	            sys_get_le16(&descriptor[OLYMPUS_DESCRIPTOR_VENDOR_OFFSET]),
+	            sys_get_le16(&descriptor[OLYMPUS_DESCRIPTOR_PRODUCT_OFFSET]),
+	            sys_get_le16(&descriptor[OLYMPUS_DESCRIPTOR_VERSION_OFFSET]));
+}
+
 static int cmd_olympus_descriptor(const struct shell *shell, size_t argc, char **argv)
 {
 	uint8_t data[OLYMPUS_DESCRIPTOR_SIZE];
@@ -691,8 +700,7 @@ static int cmd_olympus_descriptor(const struct shell *shell, size_t argc, char *
 		return err;
 	}
 	shell_hexdump(shell, data, sizeof(data));
-	shell_print(shell, "vendor=%04x product=%04x version=%04x", sys_get_le16(&data[20]),
-	            sys_get_le16(&data[22]), sys_get_le16(&data[24]));
+	print_olympus_identity(shell, "", data);
 	return 0;
 }
 
@@ -708,8 +716,23 @@ static int cmd_olympus_loader(const struct shell *shell, size_t argc, char **arg
 		shell_error(shell, "Olympus bootloader entry failed: %d", err);
 		return err;
 	}
-	shell_print(shell, "Olympus bootloader active (vendor=%04x product=%04x version=%04x)",
-	            sys_get_le16(&data[20]), sys_get_le16(&data[22]), sys_get_le16(&data[24]));
+	print_olympus_identity(shell, "Olympus bootloader active: ", data);
+	return 0;
+}
+
+static int cmd_olympus_reset(const struct shell *shell, size_t argc, char **argv)
+{
+	uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE];
+
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	int err = olympus_reset_and_probe(descriptor);
+	if(err)
+	{
+		shell_error(shell, "Olympus reset failed: %d", err);
+		return err;
+	}
+	print_olympus_identity(shell, "", descriptor);
 	return 0;
 }
 
@@ -1000,6 +1023,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
     SHELL_CMD(status, NULL, "Show last Olympus raw decode snapshot", cmd_olympus_status),
     SHELL_CMD(descriptor, NULL, "Read full Olympus HID descriptor", cmd_olympus_descriptor),
     SHELL_CMD_ARG(loader, NULL, "Enter the Olympus bootloader", cmd_olympus_loader, 1, 0),
+    SHELL_CMD_ARG(reset, NULL, "Reset and re-probe the touch controller", cmd_olympus_reset, 1, 0),
     SHELL_CMD_ARG(mdb, NULL, "Display CPU bytes <address> [count]", cmd_olympus_md, 2, 1),
     SHELL_CMD_ARG(mdh, NULL, "Display CPU LE halfwords <address> [count]", cmd_olympus_md, 2, 1),
     SHELL_CMD_ARG(mdw, NULL, "Display CPU LE words <address> [count]", cmd_olympus_md, 2, 1),
