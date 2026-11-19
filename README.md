@@ -35,7 +35,7 @@ Stock firmware parity target: `IBEX_FW_6A628345.fw`
 - [x] Olympus touchpad
   - [ ] Exactly OFW-matching pressure/click/deadzone behavior
   - [x] External power compensation
-  - [ ] Update Timp firmware at startup when needed
+  - [ ] Update the Olympus touch firmware at startup when needed
   - [ ] Match newer battery-mode electrode scaling
 - [x] Analog inputs
   - [ ] Trigger neutral deadzone seems too large

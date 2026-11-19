@@ -807,7 +807,7 @@ static int olympus_dump(const struct shell *shell, size_t argc, char **argv, boo
 	{
 		return err;
 	}
-	snprintf(name, sizeof(name), "timp-%08x-%08x%s.bin", range.address, range.length,
+	snprintf(name, sizeof(name), "olympus-%08x-%08x%s.bin", range.address, range.length,
 	         range.raw ? "" : "-virtual");
 	const struct zmodem_file file = {
 		.name = name,
@@ -976,14 +976,14 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 SHELL_STATIC_SUBCMD_SET_CREATE(
     sub_olympus,
     SHELL_CMD(status, NULL, "Show last Olympus raw decode snapshot", cmd_olympus_status),
-    SHELL_CMD(descriptor, NULL, "Read full Timp HID descriptor", cmd_olympus_descriptor),
+    SHELL_CMD(descriptor, NULL, "Read full Olympus HID descriptor", cmd_olympus_descriptor),
     SHELL_CMD_ARG(mdb, NULL, "Display CPU bytes <address> [count]", cmd_olympus_md, 2, 1),
     SHELL_CMD_ARG(mdh, NULL, "Display CPU LE halfwords <address> [count]", cmd_olympus_md, 2, 1),
     SHELL_CMD_ARG(mdw, NULL, "Display CPU LE words <address> [count]", cmd_olympus_md, 2, 1),
 #if CONFIG_IBEX_SHELL_ZMODEM
     SHELL_CMD_ARG(dump, NULL, "Send CPU ZMODEM dump <address> <length>", cmd_olympus_dump, 3, 0),
 #endif
-    SHELL_CMD(reg, &sub_olympus_reg, "Read the Timp virtual register map", NULL),
+    SHELL_CMD(reg, &sub_olympus_reg, "Read the Olympus virtual register map", NULL),
     SHELL_SUBCMD_SET_END);
 #endif
 

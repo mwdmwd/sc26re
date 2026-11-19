@@ -628,9 +628,9 @@ static void decode_pad(struct olympus_pad_state *state, const int16_t *x_samples
 	noise_threshold =
 	    scaled_setting_or_default(IBEX_SETTING_TRACKPAD_NOISE_THRESHOLD, OLYMPUS_NOISE_THRESHOLD);
 	touch_threshold =
-	    scaled_setting_or_default(IBEX_SETTING_TIMP_TOUCH_THRESHOLD_ON, OLYMPUS_TOUCH_THRESHOLD);
-	release_threshold =
-	    scaled_setting_or_default(IBEX_SETTING_TIMP_TOUCH_THRESHOLD_OFF, OLYMPUS_RELEASE_THRESHOLD);
+	    scaled_setting_or_default(IBEX_SETTING_OLYMPUS_TOUCH_THRESHOLD_ON, OLYMPUS_TOUCH_THRESHOLD);
+	release_threshold = scaled_setting_or_default(IBEX_SETTING_OLYMPUS_TOUCH_THRESHOLD_OFF,
+	                                              OLYMPUS_RELEASE_THRESHOLD);
 	grip_touch = grip_touch_threshold();
 	grip_release = grip_release_threshold(grip_touch);
 	filtered_pressure =
