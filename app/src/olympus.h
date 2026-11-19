@@ -4,6 +4,9 @@
 #include "controller.h"
 
 #define OLYMPUS_DESCRIPTOR_SIZE 30
+#define OLYMPUS_DESCRIPTOR_VENDOR_OFFSET 20
+#define OLYMPUS_DESCRIPTOR_PRODUCT_OFFSET 22
+#define OLYMPUS_DESCRIPTOR_VERSION_OFFSET 24
 #define OLYMPUS_MAX_PAYLOAD_SIZE 200
 
 struct olympus_pad_debug
@@ -34,11 +37,13 @@ struct olympus_debug_snapshot
 {
 	uint32_t frame_count;
 	bool ready;
+	bool loader_active;
 	struct olympus_pad_debug left;
 	struct olympus_pad_debug right;
 };
 
 int olympus_init(void);
+int olympus_enter_loader(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE]);
 void olympus_read_report(struct controller_report *report);
 void olympus_get_debug_snapshot(struct olympus_debug_snapshot *snapshot);
 int olympus_read_descriptor(uint8_t descriptor[OLYMPUS_DESCRIPTOR_SIZE]);

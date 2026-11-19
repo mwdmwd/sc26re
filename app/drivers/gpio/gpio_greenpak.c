@@ -14,6 +14,8 @@
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/pm/device.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 
 LOG_MODULE_REGISTER(gpio_greenpak, CONFIG_GPIO_LOG_LEVEL);
@@ -38,6 +40,7 @@ struct gpio_greenpak_data
 	gpio_port_value_t input_state;
 	gpio_port_pins_t interrupt_enabled;
 	gpio_port_pins_t pending;
+	atomic_t suspended;
 	bool read_failed;
 };
 
@@ -78,6 +81,10 @@ static void gpio_greenpak_work_handler(struct k_work *work)
 	gpio_port_value_t state;
 	gpio_port_pins_t changed = 0;
 
+	if(atomic_get(&data->suspended))
+	{
+		return;
+	}
 	if(gpio_greenpak_read_inputs(data->dev, &state) != 0)
 	{
 		/* All exposed GreenPAK inputs are active-low. */
@@ -95,7 +102,10 @@ static void gpio_greenpak_work_handler(struct k_work *work)
 		gpio_fire_callbacks(&data->callbacks, data->dev, changed);
 	}
 
-	k_work_reschedule(&data->work, K_MSEC(config->poll_interval_ms));
+	if(!atomic_get(&data->suspended))
+	{
+		k_work_reschedule(&data->work, K_MSEC(config->poll_interval_ms));
+	}
 }
 
 static void gpio_greenpak_host_interrupt(const struct device *port, struct gpio_callback *callback,
@@ -106,7 +116,10 @@ static void gpio_greenpak_host_interrupt(const struct device *port, struct gpio_
 
 	ARG_UNUSED(port);
 	ARG_UNUSED(pins);
-	k_work_reschedule(&data->work, K_NO_WAIT);
+	if(!atomic_get(&data->suspended))
+	{
+		k_work_reschedule(&data->work, K_NO_WAIT);
+	}
 }
 
 static int gpio_greenpak_pin_configure(const struct device *dev, gpio_pin_t pin, gpio_flags_t flags)
@@ -186,6 +199,26 @@ static uint32_t gpio_greenpak_get_pending_int(const struct device *dev)
 	return pending;
 }
 
+static int gpio_greenpak_pm_action(const struct device *dev, enum pm_device_action action)
+{
+	struct gpio_greenpak_data *data = dev->data;
+	struct k_work_sync sync;
+
+	switch(action)
+	{
+		case PM_DEVICE_ACTION_SUSPEND:
+			atomic_set(&data->suspended, 1);
+			k_work_cancel_delayable_sync(&data->work, &sync);
+			return 0;
+		case PM_DEVICE_ACTION_RESUME:
+			atomic_clear(&data->suspended);
+			k_work_reschedule(&data->work, K_NO_WAIT);
+			return 0;
+		default:
+			return -ENOTSUP;
+	}
+}
+
 static int gpio_greenpak_init(const struct device *dev)
 {
 	const struct gpio_greenpak_config *config = dev->config;
@@ -198,6 +231,7 @@ static int gpio_greenpak_init(const struct device *dev)
 	}
 
 	data->dev = dev;
+	atomic_set(&data->suspended, 1);
 	k_mutex_init(&data->lock);
 	k_work_init_delayable(&data->work, gpio_greenpak_work_handler);
 
@@ -235,8 +269,7 @@ static int gpio_greenpak_init(const struct device *dev)
 		}
 	}
 
-	k_work_reschedule(&data->work, K_MSEC(config->poll_interval_ms));
-	return 0;
+	return pm_device_driver_init(dev, gpio_greenpak_pm_action);
 }
 
 static const struct gpio_driver_api gpio_greenpak_api = {
@@ -258,7 +291,8 @@ static const struct gpio_driver_api gpio_greenpak_api = {
 		.poll_interval_ms = DT_INST_PROP(inst, poll_interval_ms), \
 	}; \
 	static struct gpio_greenpak_data gpio_greenpak_data_##inst; \
-	DEVICE_DT_INST_DEFINE(inst, gpio_greenpak_init, NULL, \
+	PM_DEVICE_DT_INST_DEFINE(inst, gpio_greenpak_pm_action); \
+	DEVICE_DT_INST_DEFINE(inst, gpio_greenpak_init, PM_DEVICE_DT_INST_GET(inst), \
 			      &gpio_greenpak_data_##inst, &gpio_greenpak_config_##inst, \
 			      POST_KERNEL, 80, &gpio_greenpak_api);
 

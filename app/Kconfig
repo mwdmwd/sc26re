@@ -112,8 +112,10 @@ config IBEX_OLYMPUS
 	bool "Include Ibex Olympus touchpads"
 	default y if BOARD_STEAM_CONTROLLER_IBEX
 	depends on I2C && GPIO && DT_HAS_VALVE_OLYMPUS_ENABLED
+	depends on GPIO_GREENPAK && I2C_NRFX_TWIM && PM_DEVICE
 	help
-	  Configure the Olympus touch controller and include touchpad data in HID reports.
+	  Configure the Olympus touch controller, include touchpad data in HID
+	  reports, and provide the touch controller shell commands.
 
 config IBEX_SHELL_ZMODEM
 	bool "ZMODEM shell downloads"

@@ -177,6 +177,11 @@ radio esb_bond <slot:0|1> <proteus_uuid> <ibex_uuid> [serial]
 
 `reboot_isp` is Ibex-only. It writes the flag words used by Valve's ISP reboot path and then performs a reboot.
 
+The Ibex FSC board carries a Cirque Olympus (Gen6, QFN64). U1 is marked
+`6G10A3`. In normal touch mode, `olympus reg mdb 0x4100040c 4` returned
+`04 01 ff ff` on Ibex, confirming revision 1p3 and the QFN64 package.
+[FSC board photo](https://guide-images.cdn.ifixit.com/igi/MilU1lMAGMHvhEer.full) · [Cirque Gen6 F2 specification, §§4.3 and 5.3](https://www.dropbox.com/s/eo00h8br29hmkur/IC-DS-220825%20Gen6%20F2%20Spec.pdf?dl=0)
+
 `olympus descriptor` prints the HID descriptor. `mdb`, `mdh`,
 and `mdw` display bytes, little-endian halfwords, and little-endian words; the count
 defaults to one and is measured in those units. Addresses select CPU memory:
@@ -200,6 +205,11 @@ For example, to inspect or download SystemInfo:
 olympus reg mdb 0x20000808 29
 olympus reg dump 0x20000808 29
 ```
+
+On Ibex, `olympus loader` enters the Olympus bootloader from the running USB shell.
+Entry takes five seconds and pauses GreenPAK button polling. Olympus stays
+in the loader with touch input suspended. Repeating the command reads the live
+loader identity (`0488:d0c1`). Use `power reboot` to resume touch measurements.
 
 ## Radio
 

@@ -667,6 +667,11 @@ static int cmd_olympus_status(const struct shell *shell, size_t argc, char **arg
 
 	olympus_get_debug_snapshot(&snapshot);
 	shell_print(shell, "Olympus ready=%u frames=%u", snapshot.ready, snapshot.frame_count);
+	if(snapshot.loader_active)
+	{
+		shell_print(shell, "Olympus bootloader active; touch input suspended");
+		return 0;
+	}
 	print_olympus_pad_debug(shell, "left", &snapshot.left);
 	print_olympus_pad_debug(shell, "right", &snapshot.right);
 	return 0;
@@ -688,6 +693,23 @@ static int cmd_olympus_descriptor(const struct shell *shell, size_t argc, char *
 	shell_hexdump(shell, data, sizeof(data));
 	shell_print(shell, "vendor=%04x product=%04x version=%04x", sys_get_le16(&data[20]),
 	            sys_get_le16(&data[22]), sys_get_le16(&data[24]));
+	return 0;
+}
+
+static int cmd_olympus_loader(const struct shell *shell, size_t argc, char **argv)
+{
+	uint8_t data[OLYMPUS_DESCRIPTOR_SIZE];
+
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	int err = olympus_enter_loader(data);
+	if(err)
+	{
+		shell_error(shell, "Olympus bootloader entry failed: %d", err);
+		return err;
+	}
+	shell_print(shell, "Olympus bootloader active (vendor=%04x product=%04x version=%04x)",
+	            sys_get_le16(&data[20]), sys_get_le16(&data[22]), sys_get_le16(&data[24]));
 	return 0;
 }
 
@@ -977,6 +999,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
     sub_olympus,
     SHELL_CMD(status, NULL, "Show last Olympus raw decode snapshot", cmd_olympus_status),
     SHELL_CMD(descriptor, NULL, "Read full Olympus HID descriptor", cmd_olympus_descriptor),
+    SHELL_CMD_ARG(loader, NULL, "Enter the Olympus bootloader", cmd_olympus_loader, 1, 0),
     SHELL_CMD_ARG(mdb, NULL, "Display CPU bytes <address> [count]", cmd_olympus_md, 2, 1),
     SHELL_CMD_ARG(mdh, NULL, "Display CPU LE halfwords <address> [count]", cmd_olympus_md, 2, 1),
     SHELL_CMD_ARG(mdw, NULL, "Display CPU LE words <address> [count]", cmd_olympus_md, 2, 1),

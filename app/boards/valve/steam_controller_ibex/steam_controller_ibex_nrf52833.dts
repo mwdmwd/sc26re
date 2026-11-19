@@ -388,7 +388,8 @@
 		compatible = "valve,olympus";
 		reg = <0x2c>;
 		int-gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
-		reset-gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 15 GPIO_ACTIVE_LOW>;
+		loader-select-gpios = <&gpio0 26 GPIO_ACTIVE_LOW>; /* Olympus ICIO4 / I2C1 SCL */
 		status = "okay";
 	};
 };

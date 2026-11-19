@@ -16,3 +16,8 @@ properties:
     type: phandle-array
     required: true
     description: Olympus reset output.
+
+  loader-select-gpios:
+    type: phandle-array
+    required: true
+    description: Olympus loader select output sampled at reset. On Ibex this shares I2C SCL.
