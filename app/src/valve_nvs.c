@@ -447,14 +447,15 @@ int valve_nvs_open(struct valve_nvs *nvs, valve_nvs_read_cb_t read, const void *
 	}
 	if(closed_sectors == 0U)
 	{
+		uint16_t next_sector = address_sector(address);
+
 		for(sector = 0U; sector < VALVE_NVS_SECTOR_COUNT; ++sector)
 		{
-			if(sector == active_sector || sector == address_sector(address))
+			if(sector == active_sector || sector == next_sector)
 			{
 				continue;
 			}
-			address = nvs_address(sector, 0U);
-			err = range_erased(nvs, address, VALVE_NVS_SECTOR_SIZE, &erased);
+			err = range_erased(nvs, nvs_address(sector, 0U), VALVE_NVS_SECTOR_SIZE, &erased);
 			if(err)
 			{
 				return err;
