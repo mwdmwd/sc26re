@@ -336,16 +336,6 @@ static int cal_settings_set(const char *name, size_t len, settings_read_cb read_
 
 SETTINGS_STATIC_HANDLER_DEFINE(cal, "cal", NULL, cal_settings_set, NULL, NULL);
 
-int calibration_load_settings(void)
-{
-	if(!IS_ENABLED(CONFIG_SETTINGS))
-	{
-		return -ENOTSUP;
-	}
-
-	return settings_load_subtree("cal");
-}
-
 static int save_setting(const char *path, const void *value, size_t len)
 {
 	if(!IS_ENABLED(CONFIG_SETTINGS))
@@ -381,7 +371,7 @@ static int open_valve_storage(const struct flash_area **fa, struct valve_nvs *nv
 	return err;
 }
 
-int calibration_import_imu_from_valve_storage(void)
+static int calibration_import_imu_from_valve_storage(void)
 {
 	uint8_t encoded_bias[3 * sizeof(uint32_t)];
 	const struct flash_area *fa;
@@ -421,10 +411,15 @@ int calibration_import_imu_from_valve_storage(void)
 	{
 		return 0;
 	}
+	if(err < 0)
+	{
+		LOG_WRN("Failed to read OFW gyro bias: %d", err);
+		return err;
+	}
 	if(err != sizeof(encoded_bias))
 	{
 		LOG_WRN("Ignoring OFW gyro bias with invalid length: %d", err);
-		return err < 0 ? err : -EINVAL;
+		return -EINVAL;
 	}
 
 	for(size_t axis = 0; axis < ARRAY_SIZE(bias); ++axis)
@@ -449,7 +444,7 @@ int calibration_import_imu_from_valve_storage(void)
 	return 0;
 }
 
-int calibration_import_valve_storage(void)
+static int calibration_import_valve_storage(void)
 {
 	const struct flash_area *fa;
 	struct valve_nvs ofw_nvs;
@@ -558,92 +553,68 @@ int calibration_import_valve_storage(void)
 	}
 	k_mutex_unlock(&calibration_mutex);
 
-	if(trg_l_found)
+	const struct
 	{
-		err = save_setting("cal/trg_l", &ofw_trg_l, sizeof(ofw_trg_l));
-		if(!err)
+		const char *path;
+		const void *value;
+		size_t size;
+		bool needed;
+	} imports[] = {
+		{ "cal/trg_l", &ofw_trg_l, sizeof(ofw_trg_l), trg_l_found },
+		{ "cal/trg_r", &ofw_trg_r, sizeof(ofw_trg_r), trg_r_found },
+		{ "cal/joy_l", &ofw_joy_l, sizeof(ofw_joy_l), joy_l_found },
+		{ "cal/joy_r", &ofw_joy_r, sizeof(ofw_joy_r), joy_r_found },
+		{ "cal/prs_l", &ofw_prs_l, sizeof(ofw_prs_l), prs_l_found },
+		{ "cal/prs_r", &ofw_prs_r, sizeof(ofw_prs_r), prs_r_found },
+		{ "cal/volt_offset", &ofw_volt_offset, sizeof(ofw_volt_offset), volt_offset_found },
+	};
+	int first_error = 0;
+	for(size_t i = 0; i < ARRAY_SIZE(imports); i++)
+	{
+		if(!imports[i].needed)
 		{
-			LOG_INF("Migrated cal/trg_l: pressed=%u, idle=%u, inverted=%u", ofw_trg_l.pressed,
-			        ofw_trg_l.idle, ofw_trg_l.inverted);
+			continue;
 		}
-	}
-	if(trg_r_found)
-	{
-		err = save_setting("cal/trg_r", &ofw_trg_r, sizeof(ofw_trg_r));
-		if(!err)
-		{
-			LOG_INF("Migrated cal/trg_r: pressed=%u, idle=%u, inverted=%u", ofw_trg_r.pressed,
-			        ofw_trg_r.idle, ofw_trg_r.inverted);
-		}
-	}
-	if(joy_l_found)
-	{
-		err = save_setting("cal/joy_l", &ofw_joy_l, sizeof(ofw_joy_l));
-		if(!err)
-		{
-			LOG_INF("Migrated cal/joy_l: x_min=%u, x_center=%u..%u, x_max=%u, y_min=%u, "
-			        "y_center=%u..%u, y_max=%u",
-			        ofw_joy_l.x_min, ofw_joy_l.x_center_min, ofw_joy_l.x_center_max,
-			        ofw_joy_l.x_max, ofw_joy_l.y_min, ofw_joy_l.y_center_min,
-			        ofw_joy_l.y_center_max, ofw_joy_l.y_max);
-		}
-	}
-	if(joy_r_found)
-	{
-		err = save_setting("cal/joy_r", &ofw_joy_r, sizeof(ofw_joy_r));
-		if(!err)
-		{
-			LOG_INF("Migrated cal/joy_r: x_min=%u, x_center=%u..%u, x_max=%u, y_min=%u, "
-			        "y_center=%u..%u, y_max=%u",
-			        ofw_joy_r.x_min, ofw_joy_r.x_center_min, ofw_joy_r.x_center_max,
-			        ofw_joy_r.x_max, ofw_joy_r.y_min, ofw_joy_r.y_center_min,
-			        ofw_joy_r.y_center_max, ofw_joy_r.y_max);
-		}
-	}
-	if(prs_l_found)
-	{
-		err = save_setting("cal/prs_l", &ofw_prs_l, sizeof(ofw_prs_l));
-		if(!err)
-		{
-			LOG_INF("Migrated cal/prs_l: mode=%u min=%d max=%d scale=%u", ofw_prs_l.mode,
-			        ofw_prs_l.min, ofw_prs_l.max, ofw_prs_l.pressure_scale);
-		}
-	}
-	if(prs_r_found)
-	{
-		err = save_setting("cal/prs_r", &ofw_prs_r, sizeof(ofw_prs_r));
-		if(!err)
-		{
-			LOG_INF("Migrated cal/prs_r: mode=%u min=%d max=%d scale=%u", ofw_prs_r.mode,
-			        ofw_prs_r.min, ofw_prs_r.max, ofw_prs_r.pressure_scale);
-		}
-	}
-	if(volt_offset_found)
-	{
-		err = save_setting("cal/volt_offset", &ofw_volt_offset, sizeof(ofw_volt_offset));
+		err = save_setting(imports[i].path, imports[i].value, imports[i].size);
 		if(err)
 		{
-			LOG_WRN("Failed to persist migrated cal/volt_offset: %d", err);
+			LOG_WRN("Failed to migrate %s: %d", imports[i].path, err);
+			if(!first_error)
+			{
+				first_error = err;
+			}
 		}
 		else
 		{
-			LOG_INF("Migrated cal/volt_offset: %d mV", ofw_volt_offset);
+			LOG_INF("Migrated %s", imports[i].path);
 		}
 	}
-
-	return 0;
-}
-#else
-int calibration_import_imu_from_valve_storage(void)
-{
-	return -ENODEV;
-}
-
-int calibration_import_valve_storage(void)
-{
-	return -ENODEV;
+	return first_error;
 }
 #endif
+
+void calibration_init(void)
+{
+	int err = settings_load_subtree("cal");
+
+	if(err)
+	{
+		LOG_WRN("failed to load calibration settings: %d", err);
+	}
+#if FIXED_PARTITION_EXISTS(valve_storage)
+	(void)calibration_import_imu_from_valve_storage();
+	if(!calibration_trigger_loaded(CALIBRATION_LEFT) ||
+	   !calibration_trigger_loaded(CALIBRATION_RIGHT) ||
+	   !calibration_stick_loaded(CALIBRATION_LEFT) ||
+	   !calibration_stick_loaded(CALIBRATION_RIGHT) ||
+	   !calibration_pressure_loaded(CALIBRATION_LEFT) ||
+	   !calibration_pressure_loaded(CALIBRATION_RIGHT) ||
+	   !calibration_battery_voltage_offset_loaded())
+	{
+		(void)calibration_import_valve_storage();
+	}
+#endif
+}
 
 bool calibration_read_trigger(enum calibration_side side, uint8_t *buf, size_t capacity,
                               size_t *len)

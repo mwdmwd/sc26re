@@ -127,7 +127,7 @@ int hardware_init(void)
 
 	if(IS_ENABLED(CONFIG_SETTINGS) && IS_ENABLED(CONFIG_BOARD_STEAM_CONTROLLER_IBEX))
 	{
-		(void)calibration_import_imu_from_valve_storage();
+		calibration_init();
 	}
 
 	for(size_t i = 0; i < ARRAY_SIZE(buttons); ++i)

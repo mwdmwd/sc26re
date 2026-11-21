@@ -237,26 +237,6 @@ int analog_init(void)
 	}
 #endif
 
-	if(IS_ENABLED(CONFIG_SETTINGS))
-	{
-		err = calibration_load_settings();
-		if(err)
-		{
-			LOG_WRN("failed to load analog calibration settings: %d", err);
-		}
-	}
-
-	if(IS_ENABLED(CONFIG_SETTINGS) && (!calibration_trigger_loaded(CALIBRATION_LEFT) ||
-	                                   !calibration_trigger_loaded(CALIBRATION_RIGHT) ||
-	                                   !calibration_stick_loaded(CALIBRATION_LEFT) ||
-	                                   !calibration_stick_loaded(CALIBRATION_RIGHT) ||
-	                                   !calibration_pressure_loaded(CALIBRATION_LEFT) ||
-	                                   !calibration_pressure_loaded(CALIBRATION_RIGHT) ||
-	                                   !calibration_battery_voltage_offset_loaded()))
-	{
-		(void)calibration_import_valve_storage();
-	}
-
 	if(!calibration_trigger_loaded(CALIBRATION_LEFT) ||
 	   !calibration_trigger_loaded(CALIBRATION_RIGHT) ||
 	   !calibration_stick_loaded(CALIBRATION_LEFT) ||

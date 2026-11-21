@@ -59,9 +59,7 @@ bool calibration_pressure_snapshot(enum calibration_side side,
                                    struct pressure_calibration *snapshot);
 bool calibration_battery_voltage_offset_loaded(void);
 int16_t calibration_battery_voltage_offset_mv(void);
-int calibration_load_settings(void);
-int calibration_import_imu_from_valve_storage(void);
-int calibration_import_valve_storage(void);
+void calibration_init(void);
 bool calibration_read_trigger(enum calibration_side side, uint8_t *buf, size_t capacity,
                               size_t *len);
 int calibration_stage_trigger(enum calibration_side side, const uint8_t *value, size_t len);
