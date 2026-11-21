@@ -97,9 +97,9 @@ APP_FORMAT_SOURCES := $(shell find "$(ZEPHYR_APP)" -type f \
 	! -path "$(ZEPHYR_APP)/src/sdl/*" | sort)
 IBEX_APP_BUILD_DIR := $(ZEPHYR_WORKSPACE)/$(ZEPHYR_APP_BUILD_PREFIX)-ibex/zephyr
 MICROBIT_APP_HEX := $(ZEPHYR_WORKSPACE)/$(ZEPHYR_APP_BUILD_PREFIX)-microbit/zephyr/zephyr.hex
-IBEX_BUILD_TIMESTAMP ?= $(shell sh scripts/sc26re-build-timestamp.sh)
+SC26RE_BUILD_ID ?= $(shell sh scripts/sc26re-build-timestamp.sh)
 SC26RE_BUILD_CONF := $(ZEPHYR_WORKSPACE)/sc26re-build.conf
-IBEX_CUSTOM_FW := $(IBEX_APP_BUILD_DIR)/IBEX_CUSTOM_$(IBEX_BUILD_TIMESTAMP).fw
+IBEX_CUSTOM_FW := $(IBEX_APP_BUILD_DIR)/IBEX_CUSTOM_$(SC26RE_BUILD_ID).fw
 MICROBIT_CONF_FILES := ble.conf;esb.conf;$(SC26RE_BUILD_CONF)
 IBEX_CONF_FILES := $(if $(filter 1 yes true,$(BLE)),ble.conf;esb.conf,esb.conf)
 IBEX_CONF_FILES := $(if $(filter 1 yes true,$(CDC_DIAG)),$(IBEX_CONF_FILES);ibex-cdc-diag.conf,$(IBEX_CONF_FILES))
@@ -462,7 +462,7 @@ app-ibex: zephyr-workspace zephyr-sdk-arm sc26re-build-conf
 .PHONY: sc26re-build-conf
 sc26re-build-conf:
 	@mkdir -p "$(ZEPHYR_WORKSPACE)"
-	@printf 'CONFIG_IBEX_BUILD_TIMESTAMP=0x%s\n' "$(IBEX_BUILD_TIMESTAMP)" > "$(SC26RE_BUILD_CONF)"
+	@printf 'CONFIG_IBEX_BUILD_TIMESTAMP=0x%s\n' "$(SC26RE_BUILD_ID)" > "$(SC26RE_BUILD_CONF)"
 
 .PHONY: app-ibex-bl-flash
 app-ibex-bl-flash: app-ibex
