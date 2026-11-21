@@ -7,11 +7,12 @@ import struct
 import tempfile
 import unittest
 import zlib
-from contextlib import chdir, redirect_stderr
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 import flash
+import fwtool
 
 
 def firmware_container(fw_class: str, payload: bytes) -> bytes:
@@ -241,6 +242,22 @@ class TransportTests(unittest.TestCase):
         with self.assertRaisesRegex(flash.ToolError, "report size"):
             flash.hid_exchange(hid, 0, 1, bytes(63))
         hid.send_feature_report.assert_called_once()
+
+
+    def test_build_ids_in_info_and_fwtool(self) -> None:
+        unit = flash.Device.from_type(flash.TYPE_TRITON_USB, "unit")
+        unit.current_ts = 0xF055002A
+        info = flash.hid_info_object(unit)
+        self.assertEqual(info["build_revision"], 42)
+        self.assertIsNone(info["build_timestamp_utc"])
+        with tempfile.TemporaryDirectory() as directory:
+            for suffix, expected in (("F055002A", "CFW revision: 42"), ("60000000", "2021-01-14")):
+                path = Path(directory) / f"IBEX_{suffix}.fw"
+                path.write_bytes(firmware_container("ibex", bytes(8)))
+                with redirect_stdout(io.StringIO()) as output:
+                    fwtool.parse_one(path, extract=False)
+                self.assertIn(expected, output.getvalue())
+                self.assertIn("crc ok:      True", output.getvalue())
 
 
 if __name__ == "__main__":

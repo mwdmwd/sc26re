@@ -14,33 +14,33 @@ MAGICS = {
 
 def parse_one(path: Path, extract: bool):
     b = path.read_bytes()
-    if len(b) < 32:
+    if len(b) < 40:
         raise SystemExit(f"{path}: too small")
 
     words = struct.unpack_from("<8I", b, 0)
     magic, payload_len, crc = words[:3]
     payload = b[32:]
 
+    actual_crc = zlib.crc32(payload) & 0xffffffff
     print(f"== {path.name} ==")
     print(f"type:        {MAGICS.get(magic, 'unknown!')}")
     print(f"magic:       {magic:#10x}")
     print(f"file size:   {len(b):#x}")
     print(f"payload len: {payload_len:#x}")
     print(f"crc header:  {crc:#10x}")
-    print(f"crc actual:  {zlib.crc32(payload) & 0xffffffff:#10x}")
+    print(f"crc actual:  {actual_crc:#10x}")
     print(f"len ok:      {payload_len == len(payload)}")
-    print(f"crc ok:      {crc == (zlib.crc32(payload) & 0xffffffff)}")
+    print(f"crc ok:      {crc == actual_crc}")
     print(f"reserved:    {' '.join(f'{x:#010x}' for x in words[3:])}")
 
     # decode suffix like in IBEX_FW_69FE17FF.fw
-    stem = path.stem
-    suffix = stem.rsplit("_", 1)[-1]
-    try:
+    suffix = path.stem.rsplit("_", 1)[-1]
+    if len(suffix) == 8 and all(c in "0123456789abcdefABCDEF" for c in suffix):
         ts = int(suffix, 16)
-        dt = datetime.datetime.fromtimestamp(ts, datetime.UTC)
-        print(f"suffix time: {dt.isoformat()}")
-    except Exception:
-        pass
+        if ts >> 16 == 0xF055:
+            print(f"CFW revision: {ts & 0xffff}")
+        else:
+            print(f"suffix time: {datetime.datetime.fromtimestamp(ts, datetime.UTC).isoformat()}")
 
     sp = struct.unpack_from("<I", payload, 0)[0]
     reset = struct.unpack_from("<I", payload, 4)[0]

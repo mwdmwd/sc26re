@@ -180,7 +180,7 @@ def human_ts(value: int | None) -> str:
 
 
 def timestamp_datetime(value: int | None) -> str | None:
-    if value is None:
+    if value is None or value >> 16 == 0xF055:
         return None
     try:
         return datetime.fromtimestamp(value, timezone.utc).isoformat()
@@ -1673,6 +1673,8 @@ def hid_info_object(device: Device) -> dict[str, Any]:
         value = result.get(key)
         result[f"{key}_hex"] = hex_opt(value)
         result[f"{key}_utc"] = timestamp_datetime(value)
+        if value is not None and value >> 16 == 0xF055:
+            result[key.removesuffix("_timestamp") + "_revision"] = value & 0xFFFF
     return result
 
 
