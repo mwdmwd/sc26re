@@ -394,6 +394,22 @@
 	};
 };
 
+/* The bootloader reads the ISP mailbox across reset. */
+&sram0 {
+	reg = <0x20000000 0x0001fff0>;
+};
+
+/ {
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		valve_isp_mailbox: mailbox@2001fff0 {
+			reg = <0x2001fff0 0x10>;
+		};
+	};
+};
+
 &flash0 {
 	partitions {
 		compatible = "fixed-partitions";

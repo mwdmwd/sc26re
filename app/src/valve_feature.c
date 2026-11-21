@@ -604,8 +604,7 @@ static int handle_feature_request(enum valve_feature_link link, const uint8_t *r
 			imu_reset();
 			return 0;
 		case VALVE_FEATURE_REBOOT_TO_ISP:
-			(void)power_reboot_to_valve_isp();
-			return 0;
+			return power_reboot_to_valve_isp();
 		case VALVE_FEATURE_TURN_OFF_CONTROLLER:
 			LOG_INF("Steam requested controller power-off");
 			(void)k_work_schedule(&turn_off_work, K_MSEC(VALVE_TURN_OFF_DELAY_MS));

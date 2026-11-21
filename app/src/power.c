@@ -24,7 +24,6 @@
 #include "rgbw_led.h"
 #include "watchdog.h"
 
-#define VALVE_ISP_MAGIC_BASE 0x2001fff0u
 #define POWER_OFF_RELEASE_POLL_MS 20
 #define POWER_OFF_RELEASE_DEBOUNCE_MS 100
 #define POWER_OFF_EXTERNAL_POLL_MS 100
@@ -232,7 +231,10 @@ void power_off_after_buttons_released(uint32_t release_mask)
 
 int power_reboot_to_valve_isp(void)
 {
-	volatile uint32_t *const magic = (volatile uint32_t *)VALVE_ISP_MAGIC_BASE;
+#if DT_NODE_EXISTS(DT_NODELABEL(valve_isp_mailbox))
+	volatile uint32_t *const magic =
+	    (volatile uint32_t *)DT_REG_ADDR(DT_NODELABEL(valve_isp_mailbox));
+	BUILD_ASSERT(DT_REG_SIZE(DT_NODELABEL(valve_isp_mailbox)) == 4 * sizeof(*magic));
 
 	/*
 	 * OFW: hid_power_write_isp_magic() writes these magic words and then
@@ -245,4 +247,7 @@ int power_reboot_to_valve_isp(void)
 
 	sys_reboot(SYS_REBOOT_COLD);
 	return 0;
+#else
+	return -ENOTSUP;
+#endif
 }

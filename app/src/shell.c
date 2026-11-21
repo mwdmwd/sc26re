@@ -972,7 +972,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
     sub_power, SHELL_CMD(reboot, NULL, "Reboot normally", cmd_reboot),
     SHELL_CMD(off, NULL, "Power off", cmd_power_off),
     SHELL_CMD(wake, NULL, "Show reset reason and GPIO latches captured at boot", cmd_power_wake),
-    SHELL_CMD(reboot_isp, NULL, "Reboot into Valve bootloader ISP mode", cmd_reboot_isp),
+    SHELL_COND_CMD(DT_NODE_EXISTS(DT_NODELABEL(valve_isp_mailbox)), reboot_isp, NULL,
+                   "Reboot into Valve bootloader ISP mode", cmd_reboot_isp),
     SHELL_SUBCMD_SET_END);
 
 SHELL_STATIC_SUBCMD_SET_CREATE(
