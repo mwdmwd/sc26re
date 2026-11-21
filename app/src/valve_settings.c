@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <errno.h>
-#include <stdio.h>
+#include <stdint.h>
+#if defined(CONFIG_SETTINGS_NVS)
+#include "settings_priv.h"
+#include <zephyr/kvss/nvs.h>
+#endif
 #include <string.h>
 
 #include <zephyr/kernel.h>
@@ -317,12 +321,19 @@ static bool ibex_setting_path_id(const char *path, uint8_t *id)
 static bool nvs_offset_path(const char *path, off_t *offset)
 {
 #if FIXED_PARTITION_EXISTS(storage_partition)
-	unsigned int parsed;
-	char tail;
-
-	if(sscanf(path, "nvs/%x%c", &parsed, &tail) != 1)
+	uint32_t parsed = 0;
+	if(strncmp(path, "nvs/", 4) != 0 || path[4] == '\0')
 	{
 		return false;
+	}
+	for(const char *digit = path + 4; *digit; digit++)
+	{
+		uint8_t nibble;
+		if(char2hex(*digit, &nibble) || parsed > UINT32_MAX / 16U)
+		{
+			return false;
+		}
+		parsed = parsed * 16U + nibble;
 	}
 	if(parsed >= PARTITION_SIZE(storage_partition) || (parsed % sizeof(uint32_t)) != 0U)
 	{
@@ -467,6 +478,10 @@ bool valve_settings_read(const char *path, uint8_t *buf, size_t capacity, size_t
 	return false;
 }
 
+#if FIXED_PARTITION_EXISTS(storage_partition)
+static bool raw_restore_active;
+#endif
+
 static int nvs_write_path(const char *path, const uint8_t *value, size_t len)
 {
 #if FIXED_PARTITION_EXISTS(storage_partition)
@@ -492,7 +507,9 @@ static int nvs_write_path(const char *path, const uint8_t *value, size_t len)
 	{
 		return err;
 	}
-	err = flash_area_write(fa, offset, value, len);
+	k_mutex_lock(&valve_settings_commit_mutex, K_FOREVER);
+	err = raw_restore_active ? flash_area_write(fa, offset, value, len) : -EACCES;
+	k_mutex_unlock(&valve_settings_commit_mutex);
 	flash_area_close(fa);
 	if(err)
 	{
@@ -609,7 +626,34 @@ static int nvs_commit_path(const char *path)
 	{
 		return err;
 	}
+	/* Stop all mounted settings writers, including Bluetooth, before replacing
+	 * their backing store. The next boot mounts the restored allocation table. */
+#if defined(CONFIG_SETTINGS_NVS)
+	void *storage = NULL;
+	settings_lock_take();
+	err = settings_storage_get(&storage);
+	if(!err && storage == NULL)
+	{
+		err = -ENOTSUP;
+	}
+	if(!err)
+	{
+		struct nvs_fs *fs = storage;
+		fs->ready = false;
+	}
+	settings_lock_release();
+	if(err && err != -ENOENT)
+	{
+		flash_area_close(fa);
+		return err;
+	}
+#elif defined(CONFIG_SETTINGS)
+	flash_area_close(fa);
+	return -ENOTSUP;
+#endif
+	raw_restore_active = false;
 	err = flash_area_erase(fa, 0, PARTITION_SIZE(storage_partition));
+	raw_restore_active = err == 0;
 	flash_area_close(fa);
 	if(err)
 	{

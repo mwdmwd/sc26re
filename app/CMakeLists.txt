@@ -7,6 +7,10 @@ list(APPEND BOARD_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(steam_controller)
 
+if(CONFIG_SETTINGS_NVS)
+	target_include_directories(app PRIVATE ${ZEPHYR_BASE}/subsys/settings/src)
+endif()
+
 target_sources(app PRIVATE
 	src/battery.c
 	src/calibration.c
