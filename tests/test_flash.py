@@ -91,6 +91,30 @@ class FirmwareImageTests(unittest.TestCase):
         program.assert_not_called()
 
 
+class DeviceSelectionTests(unittest.TestCase):
+    def test_unprovisioned_bootloader_selection_never_opens_a_port(self) -> None:
+        with (
+            mock.patch.object(flash, "list_bootloader_ports") as ports,
+            mock.patch.object(flash, "out"),
+        ):
+            for serial in ("", "None", "XXXXXXXXXXXXX"):
+                self.assertEqual(flash.main(["bl-info", "--serial", serial]), 1)
+            ports.assert_not_called()
+
+    def test_enter_bl_rejects_duplicate_usb_serial_before_reboot(self) -> None:
+        entries = [dict(path=p, usage_page=0xFF00, serial_number="unit") for p in (b"a", b"b")]
+        hid = mock.Mock()
+        hid.enumerate.side_effect = lambda vid, pid: entries if pid == flash.PID_TRITON_USB else []
+        with (
+            mock.patch.dict("sys.modules", hid=hid),
+            mock.patch.object(flash, "read_runtime_identity", return_value=("unit", {})),
+            mock.patch.object(flash, "send_hid_reboot_to_bootloader") as reboot,
+            self.assertRaisesRegex(flash.ToolError, "Multiple updateable devices"),
+        ):
+            flash.cmd_enter_bl(argparse.Namespace(serial="unit", verbose=False))
+        reboot.assert_not_called()
+
+
 class UpdateBackupTests(unittest.TestCase):
     device = flash.Device.from_type(flash.TYPE_TRITON_USB, "unit", hid_path=b"usb")
     args = argparse.Namespace(verbose=False)

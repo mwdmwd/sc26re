@@ -186,6 +186,10 @@ def provisioned_text(value: str | None) -> str:
     return value if value else NOT_PROVISIONED_TEXT
 
 
+def provisioned_serial(value: str | None) -> str | None:
+    return None if value in (None, "", "None", NOT_PROVISIONED_TEXT, "XXXXXXXXXXXXX") else value
+
+
 @dataclass
 class FirmwareImage:
     path: Path
@@ -321,7 +325,7 @@ class Device:
     updateable_connection: bool = True
     attributes: dict[str, int] = field(default_factory=dict)
     raw_info: bytes | None = None
-    pcba_serial: str = "None"
+    pcba_serial: str | None = None
 
     @classmethod
     def from_type(cls, type_id: int, serial_number: str | None, **kwargs: Any) -> Self:
@@ -332,7 +336,7 @@ class Device:
             name=name,
             fw_class=fw_class,
             transport=transport,
-            serial_number=serial_number,
+            serial_number=provisioned_serial(serial_number),
             updateable_connection=updateable,
             **kwargs,
         )
@@ -343,6 +347,23 @@ class Device:
         if apply_hw_gate and self.fw_class == "ibex" and self.hardware_id < min_hw_id:
             return False
         return True
+
+
+def unique_update_device(
+    devices: Iterable[Device], serial: str | None, fw_class: str | None = None
+) -> Device | None:
+    if provisioned_serial(serial) is None:
+        raise ToolError("ERROR: Automatic device selection requires a provisioned serial number")
+    matches = [
+        dev
+        for dev in devices
+        if dev.updateable_connection
+        and dev.serial_number == serial
+        and (fw_class is None or dev.fw_class == fw_class)
+    ]
+    if len(matches) > 1:
+        raise ToolError(f"ERROR: Multiple updateable devices have serial number {serial}")
+    return matches[0] if matches else None
 
 
 def parse_hid_string_payload(payload: bytes) -> str | None:
@@ -358,7 +379,7 @@ def parse_hid_string_payload(payload: bytes) -> str | None:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    return text or None
+    return provisioned_serial(text)
 
 
 def parse_numeric_payload(payload: bytes, *, strict: bool = False) -> dict[str, int]:
@@ -552,13 +573,15 @@ def cfw_nvs_read_chunk(handle: Any, report_id: int, path: str, offset: int) -> b
     raise ToolError(f"ERROR: CFW NVS read failed at offset 0x{offset:04x}: {last_error}")
 
 
-def wait_for_hid_device(serial: str, *, timeout: float, verbose: bool = False) -> Device:
+def wait_for_hid_device(
+    serial: str, fw_class: str, *, timeout: float, verbose: bool = False
+) -> Device:
     deadline = time.monotonic() + timeout
 
     while time.monotonic() < deadline:
-        for dev in enumerate_hid_devices(verbose=verbose):
-            if dev.serial_number == serial and dev.updateable_connection:
-                return dev
+        device = unique_update_device(enumerate_hid_devices(verbose=verbose), serial, fw_class)
+        if device is not None:
+            return device
         time.sleep(0.5)
 
     raise ToolError(f"ERROR: HID device did not return after update: {serial}")
@@ -679,117 +702,104 @@ def write_nvs_recovery_file(image: CfwNvsImage) -> Path:
     return path
 
 
+def read_runtime_identity(
+    handle: Any, pid: int, bcd_version: int, *, strict: bool = False
+) -> tuple[str | None, dict[str, int]]:
+    string_opcode, string_report, numeric_opcode, numeric_report = hid_report_selection(
+        pid, bcd_version
+    )
+    try:
+        serial = read_hid_string(handle, string_opcode, string_report, 1)
+    except Exception:
+        serial = None
+    return serial, read_hid_numeric(handle, numeric_opcode, numeric_report, strict=strict)
+
+
+def hid_interface_groups(entries: Iterable[dict]) -> Iterable[list[dict]]:
+    groups: dict[tuple, dict] = {}
+    for entry in entries:
+        path = entry.get("path")
+        if path is None or int(entry.get("usage_page") or 0) < 0xFF00:
+            continue
+        # hidraw exposes the USB parent shared by a unit's HID interfaces.
+        usb_parent = None
+        if os.fsdecode(path).startswith("/dev/hidraw"):
+            hidraw = Path("/sys/class/hidraw", Path(os.fsdecode(path)).name, "device").resolve()
+            usb_parent = next((p for p in hidraw.parents if (p / "idVendor").is_file()), None)
+        serial = provisioned_serial(entry.get("serial_number"))
+        key = (usb_parent is not None, usb_parent or serial or path, entry.get("release_number"))
+        groups.setdefault(key, {}).setdefault(path, entry)
+
+    for (located, _, _), paths in groups.items():
+        # Some backends expose only a descriptor serial and interface number.
+        # A repeated interface on distinct paths cannot identify a unique unit.
+        interfaces = [
+            (e.get("interface_number"), e.get("usage_page"), e.get("usage")) for e in paths.values()
+        ]
+        if not located and len(set(interfaces)) < len(interfaces):
+            for entry in paths.values():
+                yield [entry]
+        else:
+            yield list(paths.values())
+
+
 def enumerate_hid_devices(*, info_only: bool = False, verbose: bool = False) -> list[Device]:
     try:
         import hid
     except ImportError as exc:
         raise ToolError("ERROR: Missing hidapi Python module, install requirements.txt") from exc
     devices: list[Device] = []
-    seen_dongles: set[str | None] = set()
     for pid, type_id in HID_PIDS.items():
         try:
             entries = hid.enumerate(VALVE_VID, pid)
         except Exception:
             continue
-        device_paths: dict[tuple[str, str | bytes], list[bytes | str]] = {}
-        device_bcd: dict[tuple[str, str | bytes], int] = {}
-        device_serial: dict[tuple[str, str | bytes], str | None] = {}
-        for entry in entries:
-            if int(entry.get("usage_page") or 0) < 0xFF00:
-                continue
-            path = entry.get("path")
-            if path is None:
-                continue
-            raw_serial = entry.get("serial_number")
-            serial = str(raw_serial) if raw_serial else None
-            bcd_version = int(entry.get("release_number") or 0)
-            key = ("serial", serial) if serial is not None else ("path", path)
-            if key not in device_paths:
-                device_paths[key] = []
-                device_bcd[key] = bcd_version
-                device_serial[key] = serial
-            if path not in device_paths[key]:
-                device_paths[key].append(path)
-        for key, paths in device_paths.items():
-            serial = device_serial[key]
-            bcd_version = device_bcd[key]
-            string_opcode, string_report, numeric_opcode, numeric_report = hid_report_selection(
-                pid, bcd_version
-            )
-            serial_from_device: str | None = None
-            attrs: dict[str, int] | None = None
-            query_path: bytes | str | None = None
-            for path in paths:
-                handle = None
+        for group in hid_interface_groups(entries):
+            for entry in group:
+                path = entry["path"]
+                bcd_version = int(entry.get("release_number") or 0)
                 try:
                     handle = open_hid_device(path)
-                    if serial_from_device is None:
-                        try:
-                            serial_from_device = read_hid_string(
-                                handle, string_opcode, string_report, 1
-                            )
-                        except Exception:
-                            pass
-                    if attrs is None:
-                        try:
-                            attrs = read_hid_numeric(
-                                handle, numeric_opcode, numeric_report, strict=info_only
-                            )
-                            query_path = path
-                        except Exception:
-                            pass
+                    try:
+                        serial, attrs = read_runtime_identity(
+                            handle, pid, bcd_version, strict=info_only
+                        )
+                    finally:
+                        close_device(handle)
                 except Exception:
                     continue
-                finally:
-                    if handle is not None:
-                        close_device(handle)
-                if attrs is not None:
-                    break
-            if attrs is None:
+                devices.append(
+                    Device.from_type(
+                        type_id,
+                        serial or entry.get("serial_number"),
+                        hardware_id=attrs.get("hw_id", 0),
+                        current_ts=attrs.get("build_timestamp"),
+                        hid_path=path,
+                        bcd_version=bcd_version,
+                        attributes=attrs,
+                    )
+                )
+                break
+            else:
                 if info_only:
                     raise ToolError("Could not query device")
                 continue
-            resolved_serial = serial_from_device or serial
             if type_id in (TYPE_PROTEUS_USB, TYPE_NEREID_USB):
-                if resolved_serial in seen_dongles:
-                    continue
-                seen_dongles.add(resolved_serial)
-            dev = Device.from_type(
-                type_id,
-                resolved_serial,
-                hardware_id=attrs.get("hw_id", 0),
-                current_ts=attrs.get("build_timestamp"),
-                hid_path=query_path,
-                bcd_version=bcd_version,
-                attributes=attrs,
-            )
-            devices.append(dev)
-            if type_id in (TYPE_PROTEUS_USB, TYPE_NEREID_USB):
-                paired_serial: str | None = None
-                paired_hw_id: int = 0
-                paired_ts: int | None = None
-                paired_path: bytes | str | None = None
-                paired_found = False
-                for path in paths:
-                    result = read_paired_esb_controller(path)
-                    if result is not None:
-                        paired_serial, controller_attrs = result
-                        if controller_attrs is not None:
-                            paired_hw_id = controller_attrs.get("hw_id", 0)
-                            paired_ts = controller_attrs.get("build_timestamp")
-                        paired_path = path
-                        paired_found = True
-                        break
-                if paired_found:
-                    devices.append(
-                        Device.from_type(
-                            TYPE_TRITON_ESB,
-                            paired_serial,
-                            hardware_id=paired_hw_id,
-                            current_ts=paired_ts,
-                            hid_path=paired_path,
+                for entry in group:
+                    paired = read_paired_esb_controller(entry["path"])
+                    if paired is not None:
+                        paired_serial, paired_attrs = paired
+                        attrs = paired_attrs or {}
+                        devices.append(
+                            Device.from_type(
+                                TYPE_TRITON_ESB,
+                                paired_serial,
+                                hardware_id=attrs.get("hw_id", 0),
+                                current_ts=attrs.get("build_timestamp"),
+                                hid_path=entry["path"],
+                            )
                         )
-                    )
+                        break
     return devices
 
 
@@ -1126,20 +1136,17 @@ class BootInfo:
     port: str
     fw_class: str
     hw_id: int
-    unit_serial: str
-    pcba_serial: str
+    unit_serial: str | None
+    pcba_serial: str | None
     raw_response: bytes
 
 
-def decode_serial_field(data: bytes) -> str:
+def decode_serial_field(data: bytes) -> str | None:
     raw = data.split(b"\x00", 1)[0]
-    if not raw:
-        return "None"
     try:
-        text = raw.decode("utf-8")
+        return provisioned_serial(raw.decode("utf-8"))
     except UnicodeDecodeError:
-        return "None"
-    return text or "None"
+        return None
 
 
 def parse_boot_info_response(port: str, fw_class: str, response: bytes) -> BootInfo:
@@ -1147,7 +1154,7 @@ def parse_boot_info_response(port: str, fw_class: str, response: bytes) -> BootI
         raise ToolError(f"ERROR: BAD INFO RESPONSE: {response.hex()}")
     magic = struct.unpack_from("<I", response, 36)[0]
     if magic not in PROVISIONING_MAGICS_FOR_CLASS.get(fw_class, (COMMON_PROVISIONING_MAGIC,)):
-        return BootInfo(port, fw_class, 0, "None", "None", response)
+        return BootInfo(port, fw_class, 0, None, None, response)
     hw_id = struct.unpack_from("<I", response, 40)[0]
     unit_serial = decode_serial_field(response[44:60])
     pcba_serial = decode_serial_field(response[60:76])
@@ -1484,6 +1491,7 @@ def cmd_update_all(args: argparse.Namespace) -> int:
             continue
         if dev.current_ts is not None and dev.current_ts == target:
             continue
+        unique_update_device(devices, dev.serial_number, dev.fw_class)
         fw = require_firmware_for_class(args, config, dev.fw_class, device_class=dev.fw_class)
         flash_device(dev, fw, args)
     return 0
@@ -1494,6 +1502,8 @@ def flash_device(device: Device, firmware: FirmwareImage, args: argparse.Namespa
         raise ToolError(
             "ERROR: Device is visible only over BLE/ESB and cannot be flashed from this connection"
         )
+    if device.serial_number is None:
+        raise ToolError("ERROR: Automatic update requires a provisioned serial number")
     if device.transport == "serial":
         if not device.bootloader_port:
             raise ToolError("ERROR: Couldn't open BL comport")
@@ -1518,7 +1528,8 @@ def flash_device(device: Device, firmware: FirmwareImage, args: argparse.Namespa
             flash_bootloader_port(bl.bootloader_port or "", firmware, verbose=args.verbose)
             if image is not None:
                 restored = wait_for_hid_device(
-                    device.serial_number or "",
+                    device.serial_number,
+                    device.fw_class,
                     timeout=CFW_NVS_RESTORE_HID_TIMEOUT_SECONDS,
                     verbose=args.verbose,
                 )
@@ -1538,14 +1549,9 @@ def flash_device(device: Device, firmware: FirmwareImage, args: argparse.Namespa
 def cmd_update(args: argparse.Namespace) -> int:
     config = load_config_for_args(args, required=False)
     devices = discover_devices(verbose=args.verbose)
-    matches = [dev for dev in devices if dev.serial_number == args.serial]
-    if not matches:
-        raise ToolError(f"ERROR: No device with serial number: {args.serial}")
-    device = matches[0]
-    if not device.updateable_connection:
-        raise ToolError(
-            "ERROR: Device is visible only over BLE/ESB and cannot be flashed from this connection"
-        )
+    device = unique_update_device(devices, args.serial)
+    if device is None:
+        raise ToolError(f"ERROR: No updateable device with serial number: {args.serial}")
     target = args.target or device.fw_class
     if target != device.fw_class:
         raise ToolError(f"ERROR: Target {target} does not match device class {device.fw_class}")
@@ -1599,14 +1605,8 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 
 def cmd_enter_bl(args: argparse.Namespace) -> int:
-    devices = [
-        dev
-        for dev in enumerate_hid_devices(verbose=args.verbose)
-        if dev.serial_number == args.serial
-    ]
-    if not devices:
-        raise ToolError(f"ERROR: No HID device with serial number: {args.serial}")
-    send_hid_reboot_to_bootloader(devices[0])
+    device = find_updateable_hid_by_serial(args.serial, verbose=args.verbose)
+    send_hid_reboot_to_bootloader(device)
     out("SUCCESS")
     return 0
 
@@ -1632,14 +1632,10 @@ def cmd_reboot(args: argparse.Namespace) -> int:
 
 
 def find_updateable_hid_by_serial(serial: str, *, verbose: bool = False) -> Device:
-    devices = [
-        dev
-        for dev in enumerate_hid_devices(verbose=verbose)
-        if dev.serial_number == serial and dev.updateable_connection
-    ]
-    if not devices:
+    device = unique_update_device(enumerate_hid_devices(verbose=verbose), serial)
+    if device is None:
         raise ToolError(f"ERROR: No updateable HID device with serial number: {serial}")
-    return devices[0]
+    return device
 
 
 def cmd_settings_save(args: argparse.Namespace) -> int:
@@ -1707,10 +1703,17 @@ def cmd_bl_list(args: argparse.Namespace) -> int:
 
 
 def find_bootloader_by_serial(serial: str, verbose: bool = False) -> BootInfo:
+    if provisioned_serial(serial) is None:
+        raise ToolError("ERROR: Bootloader selection requires a provisioned serial number")
+    match = None
     for port_name, fw_class in list_bootloader_ports(verbose):
         info = query_boot_info(port_name, fw_class, verbose=verbose)
         if info.unit_serial == serial:
-            return info
+            if match is not None:
+                raise ToolError(f"ERROR: Multiple bootloaders have serial number {serial}")
+            match = info
+    if match is not None:
+        return match
     raise ToolError(f"ERROR: No device with serial number: {serial}")
 
 
@@ -1729,7 +1732,7 @@ def class_for_port(port_name: str, verbose: bool = False) -> str | None:
 def resolve_bootloader_selection(
     args: argparse.Namespace, *, query: bool
 ) -> tuple[str, str | None, BootInfo | None]:
-    if args.serial:
+    if args.serial is not None:
         info = find_bootloader_by_serial(args.serial, args.verbose)
         return info.port, info.fw_class, info
     fw_class = class_for_port(args.port, args.verbose)
