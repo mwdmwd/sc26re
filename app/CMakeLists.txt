@@ -70,16 +70,17 @@ if(CONFIG_BOARD_STEAM_CONTROLLER_IBEX)
 	set(IBEX_FW_NAME "IBEX_CUSTOM_${IBEX_FW_TIMESTAMP}.fw")
 	set(IBEX_FW_PATH "${PROJECT_BINARY_DIR}/zephyr/${IBEX_FW_NAME}")
 
-	add_custom_target(ibex_fw ALL
+	add_custom_command(OUTPUT ${IBEX_FW_PATH}
 		COMMAND ${PYTHON_EXECUTABLE}
 			${CMAKE_CURRENT_SOURCE_DIR}/../scripts/package-ibex-fw.py
 			--input ${PROJECT_BINARY_DIR}/zephyr/${KERNEL_BIN_NAME}
 			--elf ${PROJECT_BINARY_DIR}/zephyr/${KERNEL_ELF_NAME}
 			--output ${IBEX_FW_PATH}
-		DEPENDS zephyr_final
-		BYPRODUCTS
-			${IBEX_FW_PATH}
+		DEPENDS zephyr_final ${PROJECT_BINARY_DIR}/zephyr/${KERNEL_ELF_NAME}
+			${PROJECT_BINARY_DIR}/zephyr/${KERNEL_BIN_NAME}
+			${CMAKE_CURRENT_SOURCE_DIR}/../scripts/package-ibex-fw.py
 		COMMENT "Packaging Valve Ibex firmware container"
 		VERBATIM
 	)
+	add_custom_target(ibex_fw ALL DEPENDS ${IBEX_FW_PATH})
 endif()

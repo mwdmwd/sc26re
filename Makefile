@@ -12,7 +12,7 @@ ZEPHYR_SDK_LOCAL_DIR := $(CURDIR)/sdk/zephyr-sdk-$(ZEPHYR_SDK_VERSION)
 ZEPHYR_SDK_REQUESTED_DIR := $(or $(ZEPHYR_SDK_DIR),$(ZEPHYR_SDK_INSTALL_DIR))
 ZEPHYR_SDK_PROBE := $(CMAKE) "-DSDK_ROOT=$(ZEPHYR_SDK_REQUESTED_DIR)" -P "$(CURDIR)/scripts/zephyr-sdk.cmake"
 # Defer discovery so help, formatting, and host tools don't require CMake.
-ZEPHYR_SDK_DISCOVERED_DIR = $(shell $(ZEPHYR_SDK_PROBE))
+ZEPHYR_SDK_DISCOVERED_DIR = $(eval ZEPHYR_SDK_DISCOVERED_DIR := $(shell $(ZEPHYR_SDK_PROBE)))$(ZEPHYR_SDK_DISCOVERED_DIR)
 ZEPHYR_SDK_SELECTED_DIR = $(or $(ZEPHYR_SDK_DISCOVERED_DIR),$(abspath $(or $(ZEPHYR_SDK_REQUESTED_DIR),$(ZEPHYR_SDK_LOCAL_DIR))))
 ZEPHYR_SDK_DIR ?= $(ZEPHYR_SDK_SELECTED_DIR)
 ZEPHYR_SDK_DOWNLOAD_DIR ?= $(CURDIR)/sdk/downloads
@@ -93,7 +93,7 @@ IBEX_UICR_MAGIC ?= 0xac32a429
 IBEX_UICR_BOARD_ID ?= 0x45
 ZEPHYR_APP ?= $(CURDIR)/app
 ZEPHYR_APP_BUILD_PREFIX ?= build-app
-APP_FORMAT_SOURCES := $(shell find "$(ZEPHYR_APP)" -type f \
+APP_FORMAT_SOURCES = $(shell find "$(ZEPHYR_APP)" -type f \
 	\( -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.hh' -o -name '*.hpp' \) \
 	! -path "$(ZEPHYR_APP)/src/sdl/*" | sort)
 IBEX_APP_BUILD_DIR := $(ZEPHYR_WORKSPACE)/$(ZEPHYR_APP_BUILD_PREFIX)-ibex/zephyr
@@ -321,11 +321,8 @@ $(ZEPHYR_PATCH_STATE): $(ZEPHYR_WEST_UPDATE_STAMP) $(ZEPHYR_PATCHES) zephyr-patc
 		touch "$$state"; \
 		exit 0; \
 	fi; \
-	git -C "$(ZEPHYR_WORKSPACE)/zephyr" log --reverse --format=%H \
-		"$(ZEPHYR_PATCH_BASE)..HEAD" | while read commit; do \
-		git -C "$(ZEPHYR_WORKSPACE)/zephyr" show --format= "$$commit" | \
-			git patch-id --stable | sed 's/ .*//'; \
-	done > "$$applied_ids"; \
+	git -C "$(ZEPHYR_WORKSPACE)/zephyr" log --reverse -p --pretty=medium "$(ZEPHYR_PATCH_BASE)..HEAD" | \
+		git patch-id --stable | cut -d' ' -f1 > "$$applied_ids"; \
 	applied_count=$$(wc -l < "$$applied_ids"); \
 	desired_count=$$(wc -l < "$$desired_ids"); \
 	head -n "$$applied_count" "$$desired_ids" > "$$state_check_dir/desired-prefix"; \
@@ -336,10 +333,8 @@ $(ZEPHYR_PATCH_STATE): $(ZEPHYR_WEST_UPDATE_STAMP) $(ZEPHYR_PATCHES) zephyr-patc
 			'Reset the Zephyr workspace before rebuilding this patch stack.' >&2; \
 		exit 1; \
 	fi; \
-	: > "$$known_ids"; \
-	git -C "$(ZEPHYR_WORKSPACE)/zephyr" log --format=%H --max-count=256 | while read commit; do \
-		git -C "$(ZEPHYR_WORKSPACE)/zephyr" show --format= "$$commit" | git patch-id --stable | sed 's/ .*//' >> "$$known_ids"; \
-	done; \
+	git -C "$(ZEPHYR_WORKSPACE)/zephyr" log -p --pretty=medium --max-count=256 | \
+		git patch-id --stable | cut -d' ' -f1 > "$$known_ids"; \
 	if [ -n "$(ZEPHYR_PATCHES)" ]; then \
 		for patch in $(ZEPHYR_PATCHES); do \
 			patch_id=$$(git patch-id --stable < "$$patch" | sed 's/ .*//'); \
@@ -463,7 +458,11 @@ app-ibex: zephyr-workspace zephyr-sdk-arm sc26re-build-conf
 .PHONY: sc26re-build-conf
 sc26re-build-conf:
 	@mkdir -p "$(ZEPHYR_WORKSPACE)"
-	@printf 'CONFIG_IBEX_BUILD_TIMESTAMP=0x%s\n' "$(SC26RE_BUILD_ID)" > "$(SC26RE_BUILD_CONF)"
+	@test -n "$(SC26RE_BUILD_ID)"
+	@set -e; tmp=$$(mktemp "$(SC26RE_BUILD_CONF).XXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	printf 'CONFIG_IBEX_BUILD_TIMESTAMP=0x%s\n' "$(SC26RE_BUILD_ID)" > "$$tmp"; \
+	if ! cmp -s "$$tmp" "$(SC26RE_BUILD_CONF)"; then mv "$$tmp" "$(SC26RE_BUILD_CONF)"; fi
 
 .PHONY: app-ibex-bl-flash
 app-ibex-bl-flash: app-ibex
