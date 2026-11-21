@@ -1140,7 +1140,7 @@ static void event_handler(const struct valve_esb_backend_event *event)
 			replies_sent++;
 			break;
 		case VALVE_ESB_EVENT_RX_RECEIVED:
-			while(valve_esb_backend_read_rx_payload(&rx_payload) == 0)
+			while(atomic_get(&esb_started) && valve_esb_backend_read_rx_payload(&rx_payload) == 0)
 			{
 				bool accepted = false;
 				uint8_t frame_type;
@@ -1207,6 +1207,10 @@ int transport_esb_init(void)
 {
 	struct valve_esb_backend_config config = VALVE_ESB_BACKEND_DEFAULT_CONFIG;
 	int err;
+	if(atomic_get(&esb_started))
+	{
+		return 0;
+	}
 
 	atomic_clear(&bond_change_pending);
 	atomic_clear(&esb_started);
@@ -1267,7 +1271,8 @@ void transport_esb_deactivate(void)
 	atomic_clear(&session_connected);
 	atomic_inc(&session_generation);
 
-	/* Cancel pending and in-flight work before touching the backend. */
+	valve_esb_backend_quiesce_events();
+	/* Finish work queued by the last event before releasing the radio. */
 	if(k_current_get() == k_work_queue_thread_get(&k_sys_work_q))
 	{
 		k_work_cancel_delayable(&bond_change_work);

@@ -76,6 +76,7 @@ struct valve_esb_backend_debug
 		.selective_auto_ack = true, .use_fast_ramp_up = true, \
 	}
 
+void valve_esb_backend_quiesce_events(void);
 int valve_esb_backend_init(const struct valve_esb_backend_config *config);
 int valve_esb_backend_set_address_length(uint8_t length);
 int valve_esb_backend_set_rf_channel(uint8_t channel);

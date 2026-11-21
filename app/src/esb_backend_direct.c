@@ -24,6 +24,7 @@ LOG_MODULE_REGISTER(esb_backend_direct);
 #define RADIO_DISABLED_TIMEOUT_US 3000
 
 static valve_esb_backend_event_handler backend_event_handler;
+static K_MUTEX_DEFINE(event_dispatch_mutex);
 static uint8_t rx_dma[VALVE_ESB_BACKEND_MAX_PAYLOAD_SIZE + 2];
 static uint8_t tx_dma[VALVE_ESB_BACKEND_MAX_PAYLOAD_SIZE + 2];
 static struct valve_esb_payload rx_fifo[RX_FIFO_SIZE];
@@ -156,6 +157,7 @@ static void event_thread_entry(void *p1, void *p2, void *p3)
 	for(;;)
 	{
 		k_sem_take(&event_sem, K_FOREVER);
+		k_mutex_lock(&event_dispatch_mutex, K_FOREVER);
 
 		while(atomic_get(&pending_tx_success_events) > 0)
 		{
@@ -167,6 +169,7 @@ static void event_thread_entry(void *p1, void *p2, void *p3)
 			atomic_dec(&pending_rx_received_events);
 			emit_event(VALVE_ESB_EVENT_RX_RECEIVED);
 		}
+		k_mutex_unlock(&event_dispatch_mutex);
 	}
 }
 
@@ -246,8 +249,10 @@ static void prepare_rx(void)
 
 static void restart_rx(void)
 {
-	(void)wait_disabled();
-	prepare_rx();
+	if(wait_disabled() == 0)
+	{
+		prepare_rx();
+	}
 }
 
 static bool peek_tx_payload(struct valve_esb_payload *payload)
@@ -315,6 +320,10 @@ static void radio_isr(const void *arg)
 	}
 
 	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_END);
+	if(!rx_running)
+	{
+		return;
+	}
 	end_events++;
 	if(tx_active)
 	{
@@ -350,9 +359,10 @@ static void radio_isr(const void *arg)
 			{
 				discard_tx_payload();
 			}
-			ack_payload_active = peek_tx_payload(&ack_payload);
+			ack_payload_active = false;
 			if(wait_disabled() == 0)
 			{
+				ack_payload_active = peek_tx_payload(&ack_payload);
 				start_tx_payload(&ack_payload);
 				ack_started = true;
 			}
@@ -398,22 +408,39 @@ static void radio_isr(const void *arg)
 	}
 }
 
+void valve_esb_backend_quiesce_events(void)
+{
+	k_mutex_lock(&event_dispatch_mutex, K_FOREVER);
+	backend_event_handler = NULL;
+	atomic_clear(&pending_tx_success_events);
+	atomic_clear(&pending_rx_received_events);
+	k_mutex_unlock(&event_dispatch_mutex);
+}
+
 int valve_esb_backend_init(const struct valve_esb_backend_config *config)
 {
+	if(!config || !config->event_handler)
+	{
+		return -EINVAL;
+	}
+	if(initialized)
+	{
+		return -EALREADY;
+	}
 	int err = clocks_start();
-
 	if(err)
 	{
 		return err;
 	}
-
 	ensure_event_thread_started();
-	atomic_set(&pending_tx_success_events, 0);
-	atomic_set(&pending_rx_received_events, 0);
+	k_mutex_lock(&event_dispatch_mutex, K_FOREVER);
+	atomic_clear(&pending_tx_success_events);
+	atomic_clear(&pending_rx_received_events);
 	backend_event_handler = config->event_handler;
+	k_mutex_unlock(&event_dispatch_mutex);
 	IRQ_CONNECT(RADIO_IRQn, 1, radio_isr, NULL, 0);
-	irq_enable(RADIO_IRQn);
-	nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_END_MASK);
+	irq_disable(RADIO_IRQn);
+	nrf_radio_int_disable(NRF_RADIO, NRF_RADIO_INT_END_MASK);
 	configure_radio();
 	initialized = true;
 	return 0;
@@ -472,7 +499,10 @@ int valve_esb_backend_start_rx(void)
 	}
 
 	rx_running = true;
+	NVIC_ClearPendingIRQ(RADIO_IRQn);
+	nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_END_MASK);
 	prepare_rx();
+	irq_enable(RADIO_IRQn);
 	return 0;
 }
 
@@ -483,7 +513,18 @@ int valve_esb_backend_stop_rx(void)
 		return 0;
 	}
 
+	irq_disable(RADIO_IRQn);
+	nrf_radio_int_disable(NRF_RADIO, NRF_RADIO_INT_END_MASK);
 	rx_running = false;
+	tx_active = false;
+	nrf_radio_shorts_set(NRF_RADIO, 0);
+	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_END);
+	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
+	NVIC_ClearPendingIRQ(RADIO_IRQn);
+	if(nrf_radio_state_get(NRF_RADIO) == NRF_RADIO_STATE_DISABLED)
+	{
+		return 0;
+	}
 	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_DISABLE);
 	return wait_disabled();
 }
@@ -566,14 +607,9 @@ void valve_esb_backend_disable(void)
 {
 	if(initialized)
 	{
-		irq_disable(RADIO_IRQn);
-		nrf_radio_int_disable(NRF_RADIO, NRF_RADIO_INT_END_MASK);
-		rx_running = false;
-		tx_active = false;
-		nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_DISABLE);
-		(void)wait_disabled();
+		(void)valve_esb_backend_stop_rx();
+		valve_esb_backend_quiesce_events();
 		initialized = false;
-		backend_event_handler = NULL;
 	}
 
 	if(hfclk_manager)
