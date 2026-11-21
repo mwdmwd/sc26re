@@ -184,7 +184,6 @@ static void usb_retry_input_later(int err)
 static int usb_queue_input_report(uint8_t report_id, const uint8_t *data, size_t len)
 {
 	struct usb_input_queue_entry entry = {
-		.len = (uint8_t)(len + 1U),
 		.data = { report_id },
 	};
 	k_spinlock_key_t key;
@@ -194,10 +193,11 @@ static int usb_queue_input_report(uint8_t report_id, const uint8_t *data, size_t
 	{
 		return -ENOTCONN;
 	}
-	if(data == NULL || len + 1U > USB_INPUT_REPORT_MAX_SIZE)
+	if(data == NULL || len == 0 || len > USB_INPUT_REPORT_MAX_SIZE - 1U)
 	{
 		return -EINVAL;
 	}
+	entry.len = len + 1U;
 	memcpy(&entry.data[1], data, len);
 
 	key = k_spin_lock(&input_queue_lock);
