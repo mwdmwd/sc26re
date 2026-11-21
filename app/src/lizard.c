@@ -471,11 +471,7 @@ void lizard_update(const struct controller_report *report)
 		reset_trackpad(&trackpads[0]);
 		reset_trackpad(&trackpads[1]);
 	}
-	if(send_pending_release_reports_locked())
-	{
-		k_mutex_unlock(&lizard_mutex);
-		return;
-	}
+	(void)send_pending_release_reports_locked();
 	if(!lizard_mode || !mappings_loaded)
 	{
 		k_mutex_unlock(&lizard_mutex);
@@ -522,13 +518,16 @@ void lizard_update(const struct controller_report *report)
 	mouse_report[4] = (uint8_t)(int8_t)left_x;
 	send_mouse = !mouse_idle || report_has_data(mouse_report, sizeof(mouse_report));
 
-	if(send_mouse &&
+	if(!mouse_release_pending &&
+	   send_mouse &&
 	   transport_send_input_report(LIZARD_MOUSE_REPORT_ID, mouse_report, sizeof(mouse_report)) == 0)
 	{
 		mouse_idle = !report_has_data(mouse_report, sizeof(mouse_report));
 	}
-	if(send_keyboard && transport_send_input_report(LIZARD_KEYBOARD_REPORT_ID, keyboard_report,
-	                                                sizeof(keyboard_report)) == 0)
+	if(!keyboard_release_pending &&
+	   send_keyboard &&
+	   transport_send_input_report(LIZARD_KEYBOARD_REPORT_ID, keyboard_report,
+	                               sizeof(keyboard_report)) == 0)
 	{
 		keyboard_report_valid = true;
 		memcpy(last_keyboard_report, keyboard_report, sizeof(last_keyboard_report));
