@@ -347,9 +347,9 @@ static int cmd_radio_ble_unpair(const struct shell *shell, size_t argc, char **a
 		{
 			err = 0;
 			parsed_id = shell_strtoul(argv[1], 10, &err);
-			if(err || parsed_id > UINT8_MAX)
+			if(err || parsed_id >= CONFIG_BT_ID_MAX)
 			{
-				shell_error(shell, "BLE identity must be 0..%u or all", UINT8_MAX);
+				shell_error(shell, "BLE identity must be 0..%u or all", CONFIG_BT_ID_MAX - 1U);
 				return -EINVAL;
 			}
 			id = (uint8_t)parsed_id;
