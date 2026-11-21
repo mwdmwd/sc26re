@@ -3,6 +3,7 @@
 
 import argparse
 import io
+import json
 import struct
 import tempfile
 import unittest
@@ -96,7 +97,7 @@ class DeviceSelectionTests(unittest.TestCase):
     def test_unprovisioned_bootloader_selection_never_opens_a_port(self) -> None:
         with (
             mock.patch.object(flash, "list_bootloader_ports") as ports,
-            mock.patch.object(flash, "out"),
+            redirect_stderr(io.StringIO()),
         ):
             for serial in ("", "None", "XXXXXXXXXXXXX"):
                 self.assertEqual(flash.main(["bl-info", "--serial", serial]), 1)
@@ -130,7 +131,7 @@ class DeviceSelectionTests(unittest.TestCase):
                 flash, "bootloader_command", side_effect=flash.BootloaderTimeoutError()
             ) as erase,
             mock.patch.object(flash.time, "sleep"),
-            mock.patch.object(flash, "out"),
+            redirect_stderr(io.StringIO()),
             self.assertRaisesRegex(flash.ToolError, "no longer matches"),
         ):
             with flash.bootloader_firmware_session("isp", "ibex", "unit"):
@@ -211,7 +212,9 @@ class TransportTests(unittest.TestCase):
 
         port = mock.Mock(timeout=1)
         connection = flash.BootloaderConnection(port)
-        serial = mock.Mock(SerialException=SerialException, SerialTimeoutException=SerialTimeoutException)
+        serial = mock.Mock(
+            SerialException=SerialException, SerialTimeoutException=SerialTimeoutException
+        )
         with mock.patch.dict("sys.modules", serial=serial):
             for failure, message in (
                 (SerialTimeoutException(), "Timed out writing"),
@@ -243,6 +246,17 @@ class TransportTests(unittest.TestCase):
             flash.hid_exchange(hid, 0, 1, bytes(63))
         hid.send_feature_report.assert_called_once()
 
+    def test_verbose_json(self) -> None:
+        with (
+            mock.patch.object(flash, "list_bootloader_ports", return_value=[("isp", "ibex")]),
+            mock.patch.object(flash, "query_boot_info", side_effect=flash.ToolError("gone")),
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            for args in (["--json", "bl-list", "--verbose"], ["--verbose", "bl-list", "--json"]):
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(flash.main(args), 0)
+                    self.assertEqual(json.loads(output.getvalue()), [])
+            self.assertIn("Could not query", errors.getvalue())
 
     def test_build_ids_in_info_and_fwtool(self) -> None:
         unit = flash.Device.from_type(flash.TYPE_TRITON_USB, "unit")

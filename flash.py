@@ -167,6 +167,10 @@ def out(*args: Any) -> None:
     print(*args, flush=True)
 
 
+def diagnostic(*args: Any) -> None:
+    print(*args, file=sys.stderr, flush=True)
+
+
 def hex_opt(value: int | None) -> str | None:
     if value is None:
         return None
@@ -236,7 +240,7 @@ class FirmwareImage:
                 f"ERROR: Firmware class {fw.fw_class} does not match device class {device_class}"
             )
         if verbose and any(fw.reserved):
-            out(f"WARNING: Firmware reserved bytes are nonzero: {fw.reserved.hex()}")
+            diagnostic(f"WARNING: Firmware reserved bytes are nonzero: {fw.reserved.hex()}")
         return fw
 
     @classmethod
@@ -575,7 +579,7 @@ def cfw_nvs_read_chunk(handle: Any, report_id: int, path: str, offset: int) -> b
             last_error = exc
             if attempt == CFW_NVS_READ_ATTEMPTS:
                 break
-            out(
+            diagnostic(
                 f"WARNING: CFW NVS read offset 0x{offset:04x} failed "
                 f"({exc}); retrying ({attempt + 1}/{CFW_NVS_READ_ATTEMPTS})"
             )
@@ -617,7 +621,7 @@ def cfw_nvs_read_image(handle: Any, report_id: int, *, verbose: bool = False) ->
         image.extend(chunk)
         if verbose:
             percent = int((len(image) * 100) / size)
-            out(f"NVS SAVE: {percent}%")
+            diagnostic(f"NVS SAVE: {percent}%")
 
     return CfwNvsImage(bytes(image), chunk_size)
 
@@ -647,7 +651,7 @@ def cfw_nvs_write_image(
         stage_feature_setting(handle, report_id, path, chunk)
         if verbose:
             percent = int(((offset + len(chunk)) * 100) / size)
-            out(f"NVS RESTORE: {percent}%")
+            diagnostic(f"NVS RESTORE: {percent}%")
 
     restored = cfw_nvs_read_image(handle, report_id)
     if restored is None:
@@ -663,7 +667,7 @@ def cfw_nvs_write_image(
         )
         raise ToolError(f"ERROR: CFW NVS restore verification failed at offset 0x{mismatch:04x}")
     if verbose:
-        out("NVS VERIFY: 100%")
+        diagnostic("NVS VERIFY: 100%")
 
 
 def save_cfw_nvs_from_device(device: Device, *, verbose: bool = False) -> CfwNvsImage | None:
@@ -1128,7 +1132,7 @@ def _bootloader_exchange(
     payload = struct.pack("<H", message_id) + body
     tx = encode_frame(payload)
     if verbose:
-        out(f"BL TX 0x{message_id:04X}: payload={len(payload)} encoded={len(tx)}")
+        diagnostic(f"BL TX 0x{message_id:04X}: payload={len(payload)} encoded={len(tx)}")
     deadline = time.monotonic() + BOOTLOADER_TIMEOUT_SECONDS
     port.write(tx)
 
@@ -1154,7 +1158,7 @@ def _bootloader_exchange(
                 raise
             ignored += 1
             if verbose:
-                out(
+                diagnostic(
                     f"BL RX 0x{message_id:04X}: ignored malformed frame "
                     f"{exc.raw[:32].hex()}{'...' if len(exc.raw) > 32 else ''}"
                 )
@@ -1164,7 +1168,7 @@ def _bootloader_exchange(
         if verbose:
             preview = response[:32].hex()
             suffix = "..." if len(response) > 32 else ""
-            out(
+            diagnostic(
                 f"BL RX 0x{message_id:04X}: raw={len(raw)} decoded={len(response)} "
                 f"data={preview}{suffix}"
             )
@@ -1178,13 +1182,13 @@ def _bootloader_exchange(
             if ignored >= MAX_IGNORED_BOOTLOADER_FRAMES:
                 raise ToolError(f"ERROR: Too many empty bootloader frames for 0x{message_id:04X}")
             if verbose:
-                out(f"BL RX 0x{message_id:04X}: ignored empty frame")
+                diagnostic(f"BL RX 0x{message_id:04X}: ignored empty frame")
             continue
 
         if response[0] != 0 and len(response) > 1:
             ignored += 1
             if verbose:
-                out(
+                diagnostic(
                     f"BL RX 0x{message_id:04X}: ignored unexpected non-ACK frame "
                     f"{response[:32].hex()}{'...' if len(response) > 32 else ''}"
                 )
@@ -1345,7 +1349,7 @@ def bootloader_firmware_session(
             except BootloaderReadError as exc:
                 if attempt == FW_BEGIN_ATTEMPTS or expected_serial is None:
                     raise
-                out(f"WARNING: {exc}; retrying erase ({attempt + 1}/{FW_BEGIN_ATTEMPTS})")
+                diagnostic(f"WARNING: {exc}; retrying erase ({attempt + 1}/{FW_BEGIN_ATTEMPTS})")
             else:
                 yield port
                 return
@@ -1361,7 +1365,7 @@ def enumerate_bootloader_devices(*, verbose: bool = False) -> list[Device]:
             info = query_boot_info(port_name, fw_class, verbose=verbose)
         except ToolError:
             if verbose:
-                out(f"WARNING: Could not query bootloader port {port_name}")
+                diagnostic(f"WARNING: Could not query bootloader port {port_name}")
             continue
         type_id = TYPE_TRITON_BL if fw_class == "ibex" else TYPE_PROTEUS_BL
         dev = Device.from_type(
@@ -1785,7 +1789,7 @@ def cmd_bl_list(args: argparse.Namespace) -> int:
             infos.append(query_boot_info(port_name, fw_class, verbose=args.verbose))
         except ToolError:
             if args.verbose:
-                out(f"WARNING: Could not query bootloader port {port_name}")
+                diagnostic(f"WARNING: Could not query bootloader port {port_name}")
     if args.json_output:
         out(json.dumps([boot_info_to_json(info) for info in infos], indent=2))
     else:
@@ -2055,10 +2059,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except ToolError as exc:
-        out(str(exc))
+        diagnostic(str(exc))
         return 1
     except KeyboardInterrupt:
-        out("ERROR: Interrupted")
+        diagnostic("ERROR: Interrupted")
         return 130
 
 
