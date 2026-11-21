@@ -7,6 +7,7 @@ import os
 import stat
 import struct
 import sys
+import tempfile
 import time
 import zlib
 from dataclasses import dataclass, field
@@ -659,16 +660,23 @@ def restore_cfw_nvs_to_device(device: Device, image: CfwNvsImage, *, verbose: bo
             close_device(handle)
 
 
-def try_save_cfw_nvs_from_device(device: Device, *, verbose: bool = False) -> CfwNvsImage | None:
+def write_nvs_recovery_file(image: CfwNvsImage) -> Path:
     try:
-        image = save_cfw_nvs_from_device(device, verbose=verbose)
-    except ToolError as exc:
-        out(f"WARNING: Could not save CFW settings before update: {exc}")
-        return None
-
-    if image is not None:
-        out(f"SAVED CFW SETTINGS: {len(image.data)} bytes")
-    return image
+        backup = tempfile.NamedTemporaryFile(
+            dir=Path.cwd(), prefix="sc26re-nvs-", suffix=".bin", delete=False
+        )
+        path = Path(backup.name)
+        try:
+            with backup:
+                backup.write(image.data)
+                backup.flush()
+                os.fsync(backup.fileno())
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    except OSError as exc:
+        raise ToolError(f"ERROR: Could not save CFW settings recovery file: {exc}") from exc
+    return path
 
 
 def enumerate_hid_devices(*, info_only: bool = False, verbose: bool = False) -> list[Device]:
@@ -1482,8 +1490,6 @@ def cmd_update_all(args: argparse.Namespace) -> int:
 
 
 def flash_device(device: Device, firmware: FirmwareImage, args: argparse.Namespace) -> None:
-    cfw_nvs_backup: CfwNvsImage | None = None
-
     if not device.updateable_connection:
         raise ToolError(
             "ERROR: Device is visible only over BLE/ESB and cannot be flashed from this connection"
@@ -1495,21 +1501,33 @@ def flash_device(device: Device, firmware: FirmwareImage, args: argparse.Namespa
         return
 
     # Only Ibex has custom firmware for now.
-    if device.fw_class == "ibex":
-        cfw_nvs_backup = try_save_cfw_nvs_from_device(device, verbose=args.verbose)
+    image = (
+        save_cfw_nvs_from_device(device, verbose=args.verbose)
+        if device.fw_class == "ibex"
+        else None
+    )
+    if image is not None:
+        backup_path = write_nvs_recovery_file(image)
+        out(
+            f"SAVED CFW SETTINGS for {device.serial_number}: {backup_path} ({len(image.data)} bytes)"
+        )
     send_hid_reboot_to_bootloader(device)
     time.sleep(4)
     for bl in enumerate_bootloader_devices(verbose=args.verbose):
         if bl.serial_number == device.serial_number:
             flash_bootloader_port(bl.bootloader_port or "", firmware, verbose=args.verbose)
-            if cfw_nvs_backup is not None:
+            if image is not None:
                 restored = wait_for_hid_device(
                     device.serial_number or "",
                     timeout=CFW_NVS_RESTORE_HID_TIMEOUT_SECONDS,
                     verbose=args.verbose,
                 )
-                restore_cfw_nvs_to_device(restored, cfw_nvs_backup, verbose=args.verbose)
+                restore_cfw_nvs_to_device(restored, image, verbose=args.verbose)
                 out("RESTORED CFW SETTINGS")
+                try:
+                    backup_path.unlink()
+                except OSError as exc:
+                    out(f"WARNING: Could not remove verified settings backup {backup_path}: {exc}")
                 time.sleep(CFW_NVS_REBOOT_DELAY_SECONDS)
             return
     raise ToolError(

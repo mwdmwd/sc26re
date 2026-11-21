@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 import argparse
+import io
 import struct
 import tempfile
 import unittest
 import zlib
+from contextlib import chdir, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -87,6 +89,53 @@ class FirmwareImageTests(unittest.TestCase):
                     flash.cmd_bl_flash(args)
 
         program.assert_not_called()
+
+
+class UpdateBackupTests(unittest.TestCase):
+    device = flash.Device.from_type(flash.TYPE_TRITON_USB, "unit", hid_path=b"usb")
+    args = argparse.Namespace(verbose=False)
+
+    def test_only_the_unsupported_info_reply_skips_backup(self) -> None:
+        with mock.patch.object(
+            flash, "hid_exchange", side_effect=[b"\x00", b"", flash.ToolError("I/O")]
+        ):
+            self.assertIsNone(flash.cfw_nvs_read_info(None, 0))
+            for message in ("Malformed", "I/O"):
+                with self.assertRaisesRegex(flash.ToolError, message):
+                    flash.cfw_nvs_read_info(None, 0)
+
+    def test_failed_backup_stops_before_reboot(self) -> None:
+        with (
+            mock.patch.object(
+                flash, "save_cfw_nvs_from_device", side_effect=flash.ToolError("read failed")
+            ),
+            mock.patch.object(flash, "send_hid_reboot_to_bootloader") as reboot,
+            self.assertRaisesRegex(flash.ToolError, "read failed"),
+        ):
+            flash.flash_device(self.device, mock.Mock(fw_class="ibex"), self.args)
+        reboot.assert_not_called()
+
+    def test_failed_restore_keeps_raw_recovery_file(self) -> None:
+        image = flash.CfwNvsImage(b"settings", 4)
+        bootloader = flash.Device.from_type(flash.TYPE_TRITON_BL, "unit", bootloader_port="isp")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            chdir(directory),
+            mock.patch.object(flash, "save_cfw_nvs_from_device", return_value=image),
+            mock.patch.object(flash, "send_hid_reboot_to_bootloader"),
+            mock.patch.object(flash, "enumerate_bootloader_devices", return_value=[bootloader]),
+            mock.patch.object(flash, "flash_bootloader_port"),
+            mock.patch.object(flash, "wait_for_hid_device", return_value=self.device),
+            mock.patch.object(
+                flash, "restore_cfw_nvs_to_device", side_effect=flash.ToolError("verify failed")
+            ),
+            mock.patch.object(flash.time, "sleep"),
+            mock.patch.object(flash, "out"),
+        ):
+            with self.assertRaisesRegex(flash.ToolError, "verify failed"):
+                flash.flash_device(self.device, mock.Mock(fw_class="ibex"), self.args)
+            (backup,) = Path(directory).glob("*.bin")
+            self.assertEqual(backup.read_bytes(), image.data)
 
 
 if __name__ == "__main__":
