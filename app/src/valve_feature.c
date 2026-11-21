@@ -37,7 +37,7 @@ LOG_MODULE_REGISTER(valve_feature);
 #define VALVE_FEATURE_LOG_LIMIT 128
 #define VALVE_DIGITAL_MAPPING_CAPACITY 60
 
-static bool esb_handoff_reboot_scheduled;
+static atomic_t esb_handoff_reboot_scheduled;
 static uint32_t feature_log_count;
 static uint32_t feature_response_log_count;
 static uint8_t digital_mappings[VALVE_DIGITAL_MAPPING_CAPACITY];
@@ -613,10 +613,12 @@ static int handle_feature_request(enum valve_feature_link link, const uint8_t *r
 			if(IS_ENABLED(CONFIG_IBEX_ESB) &&
 			   len >= 6 &&
 			   request[1] == sizeof(uint32_t) &&
-			   sys_get_le32(&request[2]) == VALVE_ESB_HANDOFF_SIGNATURE &&
-			   !esb_handoff_reboot_scheduled)
+			   sys_get_le32(&request[2]) == VALVE_ESB_HANDOFF_SIGNATURE)
 			{
-				esb_handoff_reboot_scheduled = true;
+				if(!atomic_cas(&esb_handoff_reboot_scheduled, 0, 1))
+				{
+					return 0;
+				}
 				LOG_INF("Steam requested ESB handoff reboot (signature 0x%08x)",
 				        VALVE_ESB_HANDOFF_SIGNATURE);
 				radio_personality_reboot_into_after(RADIO_PERSONALITY_ESB,
