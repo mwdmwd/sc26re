@@ -147,10 +147,13 @@ static void queue_latest_input(void);
 static void feature_response_fallback_work_handler(struct k_work *work);
 static void bond_change_work_handler(struct k_work *work);
 static void channel_scan_work_handler(struct k_work *work);
+static void channel_map_work_handler(struct k_work *work);
 
-K_WORK_DELAYABLE_DEFINE(feature_response_fallback_work, feature_response_fallback_work_handler);
-K_WORK_DELAYABLE_DEFINE(bond_change_work, bond_change_work_handler);
-K_WORK_DELAYABLE_DEFINE(channel_scan_work, channel_scan_work_handler);
+static K_WORK_DELAYABLE_DEFINE(feature_response_fallback_work,
+                               feature_response_fallback_work_handler);
+static K_WORK_DELAYABLE_DEFINE(bond_change_work, bond_change_work_handler);
+static K_WORK_DELAYABLE_DEFINE(channel_scan_work, channel_scan_work_handler);
+static K_WORK_DEFINE(channel_map_work, channel_map_work_handler);
 
 static bool pending_session_busy(void)
 {
@@ -247,7 +250,7 @@ static void refresh_pairing_bond(void)
 	if(changed && valid)
 	{
 		LOG_INF("selected ESB bond slot %u %08x/%08x for puck %.*s", slot, sys_get_le32(&bond[0]),
-		        sys_get_le32(&bond[4]), 16, &bond[8]);
+		        sys_get_le32(&bond[4]), ESB_BOND_SERIAL_STORED_SIZE, &bond[ESB_BOND_SERIAL_OFFSET]);
 	}
 	else if(changed)
 	{
@@ -347,6 +350,22 @@ static void reset_channel_map(uint8_t channel)
 	k_spin_unlock(&channel_map_lock, key);
 }
 
+static int restore_discovery(void)
+{
+	pending_session_clear();
+	reset_channel_map(ESB_DISCOVERY_CHANNEL);
+	return start_discovery();
+}
+
+static void abandon_session(void)
+{
+	atomic_clear(&session_connected);
+	atomic_inc(&session_generation);
+	(void)k_work_cancel(&channel_map_work);
+	(void)k_work_cancel_delayable(&channel_scan_work);
+	clear_session_reports();
+}
+
 static int switch_channel(uint8_t channel)
 {
 	int discovery_err;
@@ -376,12 +395,8 @@ static int switch_channel(uint8_t channel)
 		return 0;
 	}
 
-	atomic_clear(&session_connected);
-	atomic_inc(&session_generation);
-	pending_session_clear();
-	reset_channel_map(ESB_DISCOVERY_CHANNEL);
-	clear_session_reports();
-	discovery_err = start_discovery();
+	abandon_session();
+	discovery_err = restore_discovery();
 	if(discovery_err)
 	{
 		LOG_ERR("failed to switch ESB channel to %u (%d) and restore discovery (%d)", channel, err,
@@ -428,8 +443,6 @@ static void channel_map_work_handler(struct k_work *work)
 
 	(void)switch_channel(channel);
 }
-
-K_WORK_DEFINE(channel_map_work, channel_map_work_handler);
 
 static void queue_latest_input(void)
 {
@@ -547,11 +560,7 @@ static void session_work_handler(struct k_work *work)
 
 	/* A new E1 replaces the old private session. Stop producers and discard
 	 * relative input before readdressing so it cannot leak across reconnects. */
-	atomic_clear(&session_connected);
-	atomic_inc(&session_generation);
-	(void)k_work_cancel(&channel_map_work);
-	(void)k_work_cancel_delayable(&channel_scan_work);
-	clear_session_reports();
+	abandon_session();
 
 	err = configure_address(session.channel, session.base, &session.prefix);
 	if(!err && atomic_get(&esb_started) == 0)
@@ -564,9 +573,7 @@ static void session_work_handler(struct k_work *work)
 	}
 	if(err)
 	{
-		pending_session_clear();
-		reset_channel_map(ESB_DISCOVERY_CHANNEL);
-		discovery_err = start_discovery();
+		discovery_err = restore_discovery();
 		if(discovery_err)
 		{
 			LOG_ERR("failed to configure ESB session (%d) and restore discovery (%d)", err,
@@ -620,13 +627,8 @@ static void channel_scan_work_handler(struct k_work *work)
 		int err;
 
 		/* OFW abandons the private address after 0x4000 RTC ticks. */
-		atomic_clear(&session_connected);
-		atomic_inc(&session_generation);
-		pending_session_clear();
-		(void)k_work_cancel(&channel_map_work);
-		reset_channel_map(ESB_DISCOVERY_CHANNEL);
-		clear_session_reports();
-		err = start_discovery();
+		abandon_session();
+		err = restore_discovery();
 		if(err)
 		{
 			LOG_WRN("failed to restart ESB discovery after session timeout: %d", err);
@@ -687,19 +689,10 @@ static void bond_change_work_handler(struct k_work *work)
 
 	/* Prevent queued work for the previous puck from rebuilding its session. */
 	k_work_cancel(&session_work);
-	k_work_cancel(&channel_map_work);
-	k_work_cancel_delayable(&channel_scan_work);
-	k_work_cancel_delayable(&feature_response_fallback_work);
-
-	atomic_clear(&session_connected);
-	atomic_inc(&session_generation);
-	pending_session_clear();
-	reset_channel_map(ESB_DISCOVERY_CHANNEL);
+	abandon_session();
 	atomic_set(&last_host_rx_ms, (atomic_val_t)k_uptime_get_32());
 	report_sequence = 0;
 	rejected_host_frame_logs_remaining = 8;
-
-	clear_session_reports();
 
 	if(atomic_get(&esb_started) == 0)
 	{
@@ -707,7 +700,7 @@ static void bond_change_work_handler(struct k_work *work)
 		return;
 	}
 
-	err = start_discovery();
+	err = restore_discovery();
 	atomic_clear(&bond_change_pending);
 	if(err)
 	{
@@ -1530,7 +1523,7 @@ int transport_esb_provision_bond(uint8_t slot, uint32_t proteus_uuid, uint32_t i
 	}
 
 	LOG_INF("provisioned ESB bond slot %u %08x/%08x for %.*s", slot, sys_get_le32(&bond[0]),
-	        sys_get_le32(&bond[4]), 16, &bond[8]);
+	        sys_get_le32(&bond[4]), ESB_BOND_SERIAL_STORED_SIZE, &bond[ESB_BOND_SERIAL_OFFSET]);
 	return 0;
 }
 
