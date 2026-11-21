@@ -60,6 +60,9 @@ MESSAGE_FW_END = 0x1236
 MESSAGE_RESET = 0x1237
 FW_DATA_CHUNK_SIZE = 0x7FFC
 MAX_IGNORED_BOOTLOADER_FRAMES = 16
+# An INFO response can contain 165 escaped bytes and two delimiters.
+MAX_BOOTLOADER_FRAME_SIZE = 2 + 2 * 165
+BOOTLOADER_TIMEOUT_SECONDS = 60
 APPLICATION_START = 0x8000
 APPLICATION_HEADER_ADDRESS = 0x7CFE0
 FW_BEGIN_ATTEMPTS = 3
@@ -449,6 +452,8 @@ def hid_exchange(
     allow_disconnect: bool = False,
     timeout: float = 0.5,
 ) -> bytes | None:
+    if len(payload) > HID_FEATURE_REPORT_SIZE - 2:
+        raise ToolError("ERROR: HID feature payload exceeds the report size")
     report = bytearray(HID_FEATURE_REPORT_SIZE)
     report[0] = report_id
     report[1] = opcode
@@ -943,7 +948,9 @@ def decode_frame_bytes(frame: bytes) -> bytes:
     return bytes(decoded)
 
 
-def read_frame(port: Any) -> tuple[bytes, bytes]:
+def read_frame(port: Any, deadline: float | None = None) -> tuple[bytes, bytes]:
+    if deadline is None:
+        deadline = time.monotonic() + BOOTLOADER_TIMEOUT_SECONDS
     try:
         import serial
     except ImportError as exc:
@@ -951,8 +958,12 @@ def read_frame(port: Any) -> tuple[bytes, bytes]:
     raw = bytearray()
     in_frame = False
     while True:
+        if time.monotonic() >= deadline:
+            raise BootloaderTimeoutError(raw)
         try:
-            chunk = port.read(1)
+            chunk = (
+                port.read(1, deadline) if isinstance(port, BootloaderConnection) else port.read(1)
+            )
         except serial.SerialException as exc:
             raise BootloaderSerialReadError(f"ERROR: Bootloader serial read failed: {exc}") from exc
         if not chunk:
@@ -966,6 +977,8 @@ def read_frame(port: Any) -> tuple[bytes, bytes]:
         if byte == SOF_BYTE:
             raw = bytearray([byte])
             continue
+        if len(raw) >= MAX_BOOTLOADER_FRAME_SIZE:
+            raise BootloaderFrameError(raw)
         raw.append(byte)
         if byte == EOF_BYTE:
             return bytes(raw), decode_frame_bytes(bytes(raw))
@@ -1010,6 +1023,7 @@ class BootloaderConnection:
         self, serial_port: Any, *, kernel_exclusive: bool = False, deadline: float | None = None
     ):
         self.serial_port = serial_port
+        self.read_timeout = serial_port.timeout
         self.firmware_started = False
         self.deadline = deadline
         self._kernel_exclusive = False
@@ -1028,22 +1042,33 @@ class BootloaderConnection:
                 close_serial_port(self)
                 raise
 
-    def read(self, size: int) -> bytes:
+    def read(self, size: int, deadline: float) -> bytes:
         if self.deadline is not None:
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                return b""
-            if self.serial_port.timeout is None or remaining < self.serial_port.timeout:
-                self.serial_port.timeout = remaining
-        return self.serial_port.read(size)
+            deadline = min(deadline, self.deadline)
+        if self.read_timeout is not None:
+            deadline = min(deadline, time.monotonic() + self.read_timeout)
+        while (remaining := deadline - time.monotonic()) > 0:
+            timeout = min(1.0, remaining)
+            if self.serial_port.timeout != timeout:
+                self.serial_port.timeout = timeout
+            data = self.serial_port.read(size)
+            if data:
+                return data
+        return b""
 
     def write(self, data: bytes) -> int:
-        if self.deadline is not None:
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                raise BootloaderTimeoutError()
-            self.serial_port.write_timeout = min(1.0, remaining)
-        written = self.serial_port.write(data)
+        import serial
+        try:
+            if self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ToolError("ERROR: Timed out writing to the bootloader")
+                self.serial_port.write_timeout = min(1.0, remaining)
+            written = self.serial_port.write(data)
+        except serial.SerialTimeoutException as exc:
+            raise ToolError("ERROR: Timed out writing to the bootloader") from exc
+        except serial.SerialException as exc:
+            raise ToolError(f"ERROR: Bootloader serial write failed: {exc}") from exc
         if written != len(data):
             raise ToolError("ERROR: Short bootloader serial write")
         return written
@@ -1104,12 +1129,13 @@ def _bootloader_exchange(
     tx = encode_frame(payload)
     if verbose:
         out(f"BL TX 0x{message_id:04X}: payload={len(payload)} encoded={len(tx)}")
+    deadline = time.monotonic() + BOOTLOADER_TIMEOUT_SECONDS
     port.write(tx)
 
     ignored = 0
     while True:
         try:
-            raw, response = read_frame(port)
+            raw, response = read_frame(port, deadline)
         except BootloaderTimeoutError as exc:
             if exc.partial:
                 message = (
@@ -1148,6 +1174,9 @@ def _bootloader_exchange(
             raise ToolError(f"ERROR: Invalid firmware acknowledgment {response.hex()}")
 
         if response == b"":
+            ignored += 1
+            if ignored >= MAX_IGNORED_BOOTLOADER_FRAMES:
+                raise ToolError(f"ERROR: Too many empty bootloader frames for 0x{message_id:04X}")
             if verbose:
                 out(f"BL RX 0x{message_id:04X}: ignored empty frame")
             continue
@@ -1239,7 +1268,7 @@ def open_serial_port(
         raise ToolError("ERROR: Missing pyserial Python module, install requirements.txt") from exc
     options: dict[str, Any] = {"exclusive": True} if os.name == "posix" else {}
     attempts_left = 10
-    timeout = 60.0
+    timeout = BOOTLOADER_TIMEOUT_SECONDS
     if deadline is not None:
         attempts_left = 1
         timeout = min(1.0, deadline - time.monotonic())
@@ -1248,7 +1277,7 @@ def open_serial_port(
     while True:
         try:
             return BootloaderConnection(
-                serial.Serial(port_name, timeout=timeout, **options),
+                serial.Serial(port_name, timeout=timeout, write_timeout=timeout, **options),
                 kernel_exclusive=sys.platform.startswith("linux"),
                 deadline=deadline,
             )

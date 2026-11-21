@@ -200,5 +200,48 @@ class UpdateBackupTests(unittest.TestCase):
             self.assertEqual(list(Path(directory).glob("*.bin")), [backup])
 
 
+class TransportTests(unittest.TestCase):
+    def test_write_failures_are_reported_without_retrying_erase(self) -> None:
+        class SerialException(OSError):
+            pass
+
+        class SerialTimeoutException(SerialException):
+            pass
+
+        port = mock.Mock(timeout=1)
+        connection = flash.BootloaderConnection(port)
+        serial = mock.Mock(SerialException=SerialException, SerialTimeoutException=SerialTimeoutException)
+        with mock.patch.dict("sys.modules", serial=serial):
+            for failure, message in (
+                (SerialTimeoutException(), "Timed out writing"),
+                (SerialException("gone"), "write failed"),
+            ):
+                port.write.side_effect = failure
+                with self.assertRaisesRegex(flash.ToolError, message) as caught:
+                    flash.bootloader_command(connection, flash.MESSAGE_FW_BEGIN)
+                self.assertNotIsInstance(caught.exception, flash.BootloaderReadError)
+
+    def test_framing_limits(self) -> None:
+        payload = bytes([flash.ESCAPE_BYTE]) * 165
+        with mock.patch.dict("sys.modules", serial=mock.Mock()):
+            wire = flash.encode_frame(payload)
+            self.assertEqual(len(wire), 332)
+            self.assertEqual(flash.read_frame(io.BytesIO(wire)), (wire, payload))
+            with self.assertRaises(flash.BootloaderFrameError):
+                flash.read_frame(io.BytesIO(flash.encode_frame(payload + b"x")))
+            port = mock.Mock()
+            port.read.side_effect = io.BytesIO(
+                flash.encode_frame(b"") * flash.MAX_IGNORED_BOOTLOADER_FRAMES
+            ).read
+            with self.assertRaisesRegex(flash.ToolError, "Too many empty"):
+                flash.bootloader_command(port, flash.MESSAGE_INFO)
+        hid = mock.Mock()
+        hid.send_feature_report.return_value = 64
+        flash.hid_exchange(hid, 0, 1, bytes(62), expect_response=False)
+        with self.assertRaisesRegex(flash.ToolError, "report size"):
+            flash.hid_exchange(hid, 0, 1, bytes(63))
+        hid.send_feature_report.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
