@@ -124,7 +124,7 @@ bool hardware_pairing_chord_pressed(void);
 void hardware_haptic_pulse(void);
 int hardware_haptic_tone(uint32_t frequency_hz, uint32_t duration_ms);
 
-int transport_init(void);
+int transport_init(bool charger_radio);
 int transport_send(const struct controller_report *report);
 int transport_send_battery_status(const struct controller_battery_report *report);
 int transport_send_input_report(uint8_t report_id, const uint8_t *data, size_t len);

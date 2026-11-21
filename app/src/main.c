@@ -65,11 +65,13 @@ static enum radio_personality boot_chord_personality(void)
 	buttons = hardware_read_buttons();
 
 	/* BLE wins the three-button chord so A+B also opens its pairing window. */
-	if(chord_pressed(buttons, CONTROLLER_BUTTON_RIGHT_SHOULDER, CONTROLLER_BUTTON_B))
+	if(IS_ENABLED(CONFIG_IBEX_BLE) &&
+	   chord_pressed(buttons, CONTROLLER_BUTTON_RIGHT_SHOULDER, CONTROLLER_BUTTON_B))
 	{
 		return RADIO_PERSONALITY_BLE;
 	}
-	if(chord_pressed(buttons, CONTROLLER_BUTTON_RIGHT_SHOULDER, CONTROLLER_BUTTON_A))
+	if(IS_ENABLED(CONFIG_IBEX_ESB) &&
+	   chord_pressed(buttons, CONTROLLER_BUTTON_RIGHT_SHOULDER, CONTROLLER_BUTTON_A))
 	{
 		return RADIO_PERSONALITY_ESB;
 	}
@@ -179,23 +181,17 @@ int main(void)
 		}
 		radio_personality_persist_after(radio_personality_get(), PERSONALITY_PERSIST_DELAY_MS);
 	}
-	set_boot_led(transport_usb_attached() && !usb_vbus_charge_radio);
-
-	if(usb_vbus_charge_radio)
-	{
-		err = transport_set_usb_radio_mode(TRANSPORT_USB_RADIO_VBUS_CHARGE);
-	}
-	else
-	{
-		err = transport_init();
-	}
+	err = transport_init(usb_vbus_charge_radio);
 	if(err)
 	{
 		LOG_ERR("transport initialization failed: %d", err);
 		return err;
 	}
 
-	LOG_INF("SC26re started in %s mode", radio_personality_name());
+	bool usb_only = transport_usb_attached() && !transport_usb_radio_allowed();
+	set_boot_led(usb_only);
+	LOG_INF("%s started in %s mode", CONFIG_IBEX_FIRMWARE_IDENTITY,
+	        usb_only ? "USB" : radio_personality_name());
 	(void)ibex_setting_get(SETTING_SLEEP_INACTIVITY_TIMEOUT, &inactivity_timeout_seconds);
 	last_activity_ms = k_uptime_get();
 

@@ -118,6 +118,7 @@ void radio_personality_init(void)
 
 	if(radio_personality_marker_is_valid(marker))
 	{
+		nrf_power_gpregret_set(NRF_POWER, 0, 0);
 		current_personality = radio_personality_from_marker(marker);
 		return;
 	}
