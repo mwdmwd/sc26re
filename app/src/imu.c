@@ -1017,7 +1017,7 @@ bool imu_settings_read(const char *path, uint8_t *buf, size_t capacity, size_t *
 	if(strcmp(path, IMU_USE_BIAS_PATH) == 0 || strcmp(path, IMU_GYRO_THRESHOLD_PATH) == 0)
 	{
 		uint8_t id = strcmp(path, IMU_USE_BIAS_PATH) == 0 ? IBEX_SETTING_IMU_USE_BIAS
-		                                                   : IBEX_SETTING_IMU_GYRO_THRESHOLD;
+		                                                  : IBEX_SETTING_IMU_GYRO_THRESHOLD;
 		int16_t value;
 
 		if(capacity < 1 || !ibex_setting_get(id, &value))
@@ -1076,7 +1076,7 @@ int imu_settings_stage(const char *path, const uint8_t *value, size_t len)
 	if(strcmp(path, IMU_USE_BIAS_PATH) == 0 || strcmp(path, IMU_GYRO_THRESHOLD_PATH) == 0)
 	{
 		uint8_t id = strcmp(path, IMU_USE_BIAS_PATH) == 0 ? IBEX_SETTING_IMU_USE_BIAS
-		                                                   : IBEX_SETTING_IMU_GYRO_THRESHOLD;
+		                                                  : IBEX_SETTING_IMU_GYRO_THRESHOLD;
 		int16_t normalized;
 
 		if(len != 1)
@@ -1183,13 +1183,13 @@ int imu_settings_commit(const char *path)
 {
 	if(strcmp(path, IMU_USE_BIAS_PATH) == 0)
 	{
-		return commit_setting_if_dirty(path, &staged_use_gyro_bias,
-		                               sizeof(staged_use_gyro_bias), &use_gyro_bias_dirty);
+		return commit_setting_if_dirty(path, &staged_use_gyro_bias, sizeof(staged_use_gyro_bias),
+		                               &use_gyro_bias_dirty);
 	}
 	if(strcmp(path, IMU_GYRO_THRESHOLD_PATH) == 0)
 	{
-		return commit_setting_if_dirty(path, &staged_gyro_threshold,
-		                               sizeof(staged_gyro_threshold), &gyro_threshold_dirty);
+		return commit_setting_if_dirty(path, &staged_gyro_threshold, sizeof(staged_gyro_threshold),
+		                               &gyro_threshold_dirty);
 	}
 	if(strcmp(path, IMU_MOUNTING_MATRIX_PATH) == 0)
 	{
