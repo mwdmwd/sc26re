@@ -29,8 +29,8 @@ WORD_PATCHES = (
     # flags/pin, and label pointer. Stock A/B already use the nRF GPIO0 device
     # (gpio@50000000); keep their active-low/pull-up flags while retargeting
     # them to the micro:bit front buttons: Button A is P0.14, Button B is P0.23.
-    (0x4ED48, 0x00110017, 0x0011000E, "button A pin P1.23 -> micro:bit P0.14"),
-    (0x4ED58, 0x0011000A, 0x00110017, "button B pin P1.10 -> micro:bit P0.23"),
+    (0x4ED48, 0x00110017, 0x0011000E, "button A pin P0.23 -> micro:bit P0.14"),
+    (0x4ED58, 0x0011000A, 0x00110017, "button B pin P0.10 -> micro:bit P0.23"),
     # This pinctrl state otherwise reconfigures P0.14 after boot, overriding
     # Button A's pull-up input setup. Keep it as a pulled-up GPIO input.
     (0x4E2DC, 0x0C00800E, 0x0C00060E, "pinctrl P0.14 active -> pulled-up input"),
