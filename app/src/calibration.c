@@ -16,7 +16,6 @@
 
 LOG_MODULE_REGISTER(calibration);
 
-#define IMU_GYRO_BIAS_PATH "cal/sensors/gyroscope/bias"
 #define BATTERY_VOLTAGE_OFFSET_LIMIT_MV 500
 
 struct side_calibration

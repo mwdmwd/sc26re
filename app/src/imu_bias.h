@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#define IMU_GYRO_BIAS_PATH "cal/sensors/gyroscope/bias"
+
 /* Far above a normal stationary gyro offset, but below plausible motion. */
 #define IMU_GYRO_BIAS_MAX_RAD_S 1.0f
 

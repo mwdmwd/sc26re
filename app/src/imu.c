@@ -49,7 +49,6 @@ static const struct device *const imu_dev = DEVICE_DT_GET(DT_ALIAS(accel0));
 #define IMU_GYRO_DZ_THRESHOLD_PATH "settings/sensors/imu/gyro_dz_threshold"
 #define IMU_USE_BIAS_PATH "settings/sensors/imu/use_bias"
 #define IMU_GYRO_THRESHOLD_PATH "settings/sensors/imu/gyro_threshold"
-#define IMU_GYRO_BIAS_PATH "cal/sensors/gyroscope/bias"
 
 static int8_t mounting_matrix[9] = {
 	/* clang-format off */
@@ -61,7 +60,7 @@ static int8_t mounting_matrix[9] = {
 static int8_t staged_mounting_matrix[9];
 static bool mounting_matrix_dirty;
 
-static uint16_t imu_mode;
+static atomic_t imu_mode;
 
 static int32_t gyro_dz_threshold;
 static int32_t staged_gyro_dz_threshold;
@@ -310,7 +309,17 @@ static int wait_for_stream_restart(uint32_t generation)
 }
 #endif
 
-static int program_gyro_bias(void)
+/* Replacement callers hold imu_settings_mutex. Publish the staged value at the
+ * same point as the live bias, even if the subsequent FIFO restart fails. */
+static void stage_applied_gyro_bias(const float *replacement)
+{
+	memcpy(gyro_bias, replacement, sizeof(gyro_bias));
+	memcpy(staged_gyro_bias, replacement, sizeof(staged_gyro_bias));
+	memcpy(gyro_bias_candidate, replacement, sizeof(gyro_bias_candidate));
+	gyro_bias_dirty = true;
+}
+
+static int program_gyro_bias(const float *replacement)
 {
 #if IMU_HAS_DEVICE
 	struct sensor_value bias[3];
@@ -319,6 +328,12 @@ static int program_gyro_bias(void)
 
 	if(!device_is_ready(imu_dev))
 	{
+		if(replacement)
+		{
+			k_mutex_lock(&imu_io_lock, K_FOREVER);
+			stage_applied_gyro_bias(replacement);
+			k_mutex_unlock(&imu_io_lock);
+		}
 		return 0;
 	}
 
@@ -326,9 +341,18 @@ static int program_gyro_bias(void)
 	k_mutex_lock(&imu_io_lock, K_FOREVER);
 	for(size_t i = 0; i < 3; ++i)
 	{
-		(void)sensor_value_from_float(&bias[i], gyro_bias[i]);
+		(void)sensor_value_from_float(&bias[i], replacement ? replacement[i] : gyro_bias[i]);
 	}
 	err = sensor_attr_set(imu_dev, SENSOR_CHAN_GBIAS_XYZ, SENSOR_ATTR_OFFSET, bias);
+	if(!err)
+	{
+		if(replacement)
+		{
+			stage_applied_gyro_bias(replacement);
+		}
+		latest_sflp_bias_valid = false;
+		last_sflp_bias_update_us = 0;
+	}
 	if(!err && atomic_get(&imu_stream_active) != 0)
 	{
 		restart_generation = request_stream_restart();
@@ -343,13 +367,20 @@ static int program_gyro_bias(void)
 
 	return err;
 #else
+	if(replacement)
+	{
+		k_mutex_lock(&imu_io_lock, K_FOREVER);
+		stage_applied_gyro_bias(replacement);
+		k_mutex_unlock(&imu_io_lock);
+	}
 	return 0;
 #endif
 }
 
-static int program_gyro_threshold(void)
+static int program_gyro_threshold(bool force)
 {
 #if IMU_HAS_DEVICE
+	static int applied = -1;
 	struct sensor_value threshold = { 0 };
 	int err;
 
@@ -362,12 +393,18 @@ static int program_gyro_threshold(void)
 	k_mutex_lock(&imu_io_lock, K_FOREVER);
 	threshold.val1 = gyro_threshold;
 	/* The driver serializes this update with FIFO I/O without resetting SFLP. */
-	err = sensor_attr_set(imu_dev, SENSOR_CHAN_GYRO_XYZ,
-	                      SENSOR_ATTR_LSM6DSV16X_GYRO_CALIBRATION_THRESHOLD, &threshold);
+	err = 0;
+	if(force || applied != threshold.val1)
+	{
+		err = sensor_attr_set(imu_dev, SENSOR_CHAN_GYRO_XYZ,
+		                      SENSOR_ATTR_LSM6DSV16X_GYRO_CALIBRATION_THRESHOLD, &threshold);
+		applied = err ? -1 : threshold.val1;
+	}
 	k_mutex_unlock(&imu_io_lock);
 	k_mutex_unlock(&imu_bias_program_lock);
 	return err;
 #else
+	ARG_UNUSED(force);
 	return 0;
 #endif
 }
@@ -391,8 +428,8 @@ void imu_reset(void)
 	k_mutex_lock(&imu_io_lock, K_FOREVER);
 	last_sflp_bias_update_us = 0;
 	k_mutex_unlock(&imu_io_lock);
-	(void)program_gyro_threshold();
-	(void)program_gyro_bias();
+	(void)program_gyro_threshold(true);
+	(void)program_gyro_bias(NULL);
 }
 
 static void apply_mode(uint16_t mode)
@@ -401,13 +438,17 @@ static void apply_mode(uint16_t mode)
 	bool enabled = mode != SETTING_GYRO_MODE_OFF;
 	uint16_t old_mode;
 
-	k_mutex_lock(&imu_io_lock, K_FOREVER);
-	old_mode = imu_mode;
+	old_mode = atomic_set(&imu_mode, mode);
 	was_enabled = old_mode != SETTING_GYRO_MODE_OFF;
-	imu_mode = mode;
-	k_mutex_unlock(&imu_io_lock);
 	if(enabled && (!was_enabled || old_mode != mode))
 	{
+		int16_t threshold;
+		k_mutex_lock(&imu_io_lock, K_FOREVER);
+		if(ibex_setting_get(IBEX_SETTING_IMU_GYRO_THRESHOLD, &threshold))
+		{
+			gyro_threshold = (uint8_t)threshold;
+		}
+		k_mutex_unlock(&imu_io_lock);
 		imu_reset();
 	}
 	if(was_enabled != enabled)
@@ -435,7 +476,7 @@ static void setting_changed(uint8_t id, int16_t value)
 		k_mutex_lock(&imu_io_lock, K_FOREVER);
 		gyro_threshold = (uint8_t)value;
 		k_mutex_unlock(&imu_io_lock);
-		err = program_gyro_threshold();
+		err = program_gyro_threshold(false);
 		if(err)
 		{
 			LOG_WRN("failed to program gyro calibration threshold: %d", err);
@@ -762,7 +803,9 @@ static int build_imu_report_from_stream(const uint8_t *buf)
 		apply_orientation_i16(oriented);
 		for(size_t i = 0; i < 3; ++i)
 		{
-			if(-gyro_dz_threshold < oriented[i] && gyro_dz_threshold > oriented[i])
+			if(gyro_dz_threshold > 0 &&
+			   -gyro_dz_threshold < oriented[i] &&
+			   gyro_dz_threshold > oriented[i])
 			{
 				oriented[i] = 0;
 			}
@@ -927,12 +970,7 @@ static void imu_stream_thread_main(void *arg1, void *arg2, void *arg3)
 
 int imu_read_report(struct controller_report *report)
 {
-	bool enabled;
-
-	k_mutex_lock(&imu_io_lock, K_FOREVER);
-	enabled = imu_mode != SETTING_GYRO_MODE_OFF;
-	k_mutex_unlock(&imu_io_lock);
-	if(!enabled)
+	if(atomic_get(&imu_mode) == SETTING_GYRO_MODE_OFF)
 	{
 		return 0;
 	}
@@ -948,14 +986,9 @@ int imu_calibrate_gyro(void)
 
 	k_mutex_lock(&imu_settings_mutex, K_FOREVER);
 	k_mutex_lock(&imu_io_lock, K_FOREVER);
-	memcpy(gyro_bias, gyro_bias_candidate, sizeof(gyro_bias));
-	memcpy(staged_gyro_bias, gyro_bias, sizeof(staged_gyro_bias));
-	memcpy(saved_bias, gyro_bias, sizeof(saved_bias));
-	gyro_bias_dirty = false;
-	last_sflp_bias_update_us = 0;
+	memcpy(saved_bias, gyro_bias_candidate, sizeof(saved_bias));
 	k_mutex_unlock(&imu_io_lock);
-
-	err = program_gyro_bias();
+	err = program_gyro_bias(saved_bias);
 	if(err)
 	{
 		LOG_WRN("failed to program gyro bias: %d", err);
@@ -963,21 +996,19 @@ int imu_calibrate_gyro(void)
 		return err;
 	}
 
-	if(!IS_ENABLED(CONFIG_SETTINGS))
+	if(IS_ENABLED(CONFIG_SETTINGS))
 	{
-		k_mutex_unlock(&imu_settings_mutex);
-		return 0;
+		err = settings_save_one(IMU_GYRO_BIAS_PATH, saved_bias, sizeof(saved_bias));
+		if(err)
+		{
+			LOG_WRN("failed to save gyro bias: %d", err);
+			k_mutex_unlock(&imu_settings_mutex);
+			return err;
+		}
+		LOG_INF("saved gyro biases");
 	}
-
-	err = settings_save_one(IMU_GYRO_BIAS_PATH, saved_bias, sizeof(saved_bias));
-	if(err)
-	{
-		LOG_WRN("failed to save gyro bias: %d", err);
-		k_mutex_unlock(&imu_settings_mutex);
-		return err;
-	}
+	gyro_bias_dirty = false;
 	k_mutex_unlock(&imu_settings_mutex);
-	LOG_INF("saved gyro biases");
 	return 0;
 }
 
@@ -1114,20 +1145,9 @@ int imu_settings_stage(const char *path, const uint8_t *value, size_t len)
 			return -ERANGE;
 		}
 		k_mutex_lock(&imu_settings_mutex, K_FOREVER);
-		k_mutex_lock(&imu_io_lock, K_FOREVER);
-		memcpy(staged_gyro_bias, received_bias, sizeof(staged_gyro_bias));
-		memcpy(gyro_bias, staged_gyro_bias, sizeof(gyro_bias));
-		memcpy(gyro_bias_candidate, gyro_bias, sizeof(gyro_bias_candidate));
-		gyro_bias_dirty = true;
-		last_sflp_bias_update_us = 0;
-		k_mutex_unlock(&imu_io_lock);
-		err = program_gyro_bias();
+		err = program_gyro_bias(received_bias);
 		k_mutex_unlock(&imu_settings_mutex);
-		if(err)
-		{
-			return err;
-		}
-		return 0;
+		return err;
 	}
 
 	return -ENOENT;
