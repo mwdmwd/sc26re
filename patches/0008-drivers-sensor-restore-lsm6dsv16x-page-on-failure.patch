@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SC26re user <@>
+Date: Fri, 20 Nov 2026 22:52:29 +0100
+Subject: [PATCH] drivers: sensor: restore LSM6DSV16X page selection on failure
+
+Restore the default embedded page after a failed threshold update.
+Count register data writes in the streaming emulator.
+
+diff --git a/drivers/sensor/st/lsm6dsv16x/lsm6dsv16x.c b/drivers/sensor/st/lsm6dsv16x/lsm6dsv16x.c
+index 5b63a787512..4dc4c21cc19 100644
+--- a/drivers/sensor/st/lsm6dsv16x/lsm6dsv16x.c
++++ b/drivers/sensor/st/lsm6dsv16x/lsm6dsv16x.c
+@@ -635,7 +635,7 @@ static uint16_t lsm6dsv16x_positive_float_to_half(float value)
+ 
+ static int lsm6dsv16x_gyro_calibration_threshold_set(const struct device *dev, uint8_t percent)
+ {
+-	/* Ibex 6A628345 pauses SFLP, then writes a binary16 value to embedded page 0,
++	/* Pause SFLP before writing the binary16 threshold to embedded page 0,
+ 	 * address 0x98. That address is absent from ST's public register names.
+ 	 */
+ 	const struct lsm6dsv16x_config *cfg = dev->config;
+@@ -646,6 +646,7 @@ static int lsm6dsv16x_gyro_calibration_threshold_set(const struct device *dev, u
+ 	uint8_t value;
+ 	bool saved_valid = false;
+ 	bool page_write_enabled = false;
++	bool restore_page = false;
+ 	int ret;
+ 
+ #ifdef CONFIG_LSM6DSV16X_STREAM
+@@ -664,6 +665,7 @@ static int lsm6dsv16x_gyro_calibration_threshold_set(const struct device *dev, u
+ 		goto restore;
+ 	}
+ 	saved_valid = true;
++	restore_page = true;
+ 	value = 3;
+ 	ret = lsm6dsv16x_write_reg(ctx, LSM6DSV16X_PAGE_SEL, &value, 1);
+ 	if (ret != 0) {
+@@ -683,6 +685,7 @@ static int lsm6dsv16x_gyro_calibration_threshold_set(const struct device *dev, u
+ 	if (ret != 0) {
+ 		goto restore;
+ 	}
++	restore_page = false;
+ 	for (unsigned int attempt = 0; attempt < 1000U; ++attempt) {
+ 		ret = lsm6dsv16x_read_reg(ctx, LSM6DSV16X_EMB_FUNC_EXEC_STATUS, &value, 1);
+ 		if (ret != 0 || (value & 1U) != 0U) {
+@@ -716,6 +719,11 @@ static int lsm6dsv16x_gyro_calibration_threshold_set(const struct device *dev, u
+ 	ret = lsm6dsv16x_write_reg(ctx, LSM6DSV16X_PAGE_VALUE, &value, 1);
+ 
+ restore:
++	value = 1;
++	if (restore_page && lsm6dsv16x_write_reg(ctx, LSM6DSV16X_PAGE_SEL, &value, 1) != 0 &&
++	    ret == 0) {
++		ret = -EIO;
++	}
+ 	value = 0;
+ 	if (page_write_enabled && lsm6dsv16x_write_reg(ctx, LSM6DSV16X_PAGE_RW,
+ 	                                                &value, 1) != 0 && ret == 0) {
+diff --git a/tests/drivers/sensor/lsm6dsv16x_stream/src/lsm6dsv16x_emul.c b/tests/drivers/sensor/lsm6dsv16x_stream/src/lsm6dsv16x_emul.c
+index cc2ae88186a..0c59e44eb59 100644
+--- a/tests/drivers/sensor/lsm6dsv16x_stream/src/lsm6dsv16x_emul.c
++++ b/tests/drivers/sensor/lsm6dsv16x_stream/src/lsm6dsv16x_emul.c
+@@ -126,8 +126,8 @@ static int lsm6dsv16x_emul_transfer(const struct emul *target, struct i2c_msg *m
+ 				pause = true;
+ 				data->pause_armed = false;
+ 			}
+-			data->write_count[data->address]++;
+ 			for (uint32_t j = 1; j < msg->len; j++) {
++				data->write_count[data->address]++;
+ 				emul_write_byte(data, data->address++, msg->buf[j]);
+ 			}
+ 			continue;
