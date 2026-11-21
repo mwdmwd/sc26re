@@ -58,13 +58,13 @@ enum puck_request_type
 static const struct device *const puck_uart = DEVICE_DT_GET(PUCK_UART_NODE);
 static atomic_t puck_initialized;
 static atomic_t puck_active;
-static atomic_t puck_frame_seen;
 static atomic_t puck_rx_overflow;
 static uint8_t puck_status_sequence;
 static uint8_t puck_feature_request[PUCK_FEATURE_BODY_SIZE];
 static size_t puck_feature_request_len;
 static uint8_t puck_last_tx_frame[PUCK_FRAME_SIZE];
 static bool puck_last_tx_frame_valid;
+static const uint8_t empty_frame[PUCK_FRAME_SIZE];
 
 RING_BUF_DECLARE(puck_rx_ringbuf, PUCK_RX_BUFFER_BYTES);
 K_SEM_DEFINE(puck_rx_ready, 0, 1);
@@ -119,7 +119,6 @@ static void puck_uart_isr(const struct device *dev, void *user_data)
 
 	if(received)
 	{
-		atomic_set(&puck_active, 1);
 		k_sem_give(&puck_rx_ready);
 	}
 }
@@ -263,7 +262,9 @@ static bool puck_frame_reader_push(struct puck_frame_reader *reader, uint8_t byt
 	}
 
 	reader->window[reader->used++] = byte;
-	if(reader->used != PUCK_FRAME_SIZE || puck_crc16(0, reader->window, PUCK_FRAME_SIZE) != 0)
+	if(reader->used != PUCK_FRAME_SIZE ||
+	   puck_crc16(0, reader->window, PUCK_FRAME_SIZE) != 0 ||
+	   memcmp(reader->window, empty_frame, PUCK_FRAME_SIZE) == 0)
 	{
 		return false;
 	}
@@ -283,6 +284,7 @@ static bool puck_frame_reader_push(struct puck_frame_reader *reader, uint8_t byt
 static int puck_read_frame(struct puck_frame_reader *reader, uint8_t frame[static PUCK_FRAME_SIZE],
                            k_timeout_t timeout)
 {
+	k_timepoint_t deadline = sys_timepoint_calc(timeout);
 	for(;;)
 	{
 		uint8_t byte;
@@ -295,14 +297,17 @@ static int puck_read_frame(struct puck_frame_reader *reader, uint8_t frame[stati
 
 		while(ring_buf_get(&puck_rx_ringbuf, &byte, 1) != 0)
 		{
+			if(sys_timepoint_expired(deadline))
+			{
+				return -ETIMEDOUT;
+			}
 			if(puck_frame_reader_push(reader, byte, frame))
 			{
-				atomic_set(&puck_frame_seen, 1);
 				return 0;
 			}
 		}
 
-		if(k_sem_take(&puck_rx_ready, timeout) != 0)
+		if(k_sem_take(&puck_rx_ready, sys_timepoint_timeout(deadline)) != 0)
 		{
 			return -ETIMEDOUT;
 		}
@@ -374,7 +379,7 @@ int puck_interface_init(void)
 
 bool puck_interface_active(void)
 {
-	return atomic_get(&puck_active) != 0 && atomic_get(&puck_frame_seen) != 0;
+	return atomic_get(&puck_active) != 0;
 }
 
 #else
