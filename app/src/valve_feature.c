@@ -494,11 +494,9 @@ static ssize_t build_feature_response(enum valve_feature_link link, const uint8_
 				*cursor++ = 0;
 			}
 			break;
-		case VALVE_FEATURE_CLEAR_SETTINGS_VALUES:
 		case VALVE_FEATURE_GET_SETTINGS_VALUES:
 		case VALVE_FEATURE_GET_SETTINGS_MAXS:
 		case VALVE_FEATURE_GET_SETTINGS_DEFAULTS:
-		case VALVE_FEATURE_LOAD_DEFAULT_SETTINGS:
 		{
 			size_t settings_len;
 
@@ -509,6 +507,8 @@ static ssize_t build_feature_response(enum valve_feature_link link, const uint8_
 			cursor += settings_len;
 			break;
 		}
+		case VALVE_FEATURE_LOAD_DEFAULT_SETTINGS:
+		case VALVE_FEATURE_CLEAR_SETTINGS_VALUES:
 		case VALVE_FEATURE_SET_DIGITAL_MAPPINGS:
 		case VALVE_FEATURE_CLEAR_DIGITAL_MAPPINGS:
 		case VALVE_FEATURE_SET_DEFAULT_DIGITAL_MAPPINGS:

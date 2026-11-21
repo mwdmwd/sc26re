@@ -77,8 +77,8 @@ static const struct ibex_setting_entry setting_entries[IBEX_SETTING_COUNT] = {
 	[31] = OFW_SETTING_ENTRY(400, 0, 800, "olympus_click_release", NULL),
 	[32] = SETTING_ENTRY(800, 100, 1200, "trackpad_outer_spin_horizontal_only", NULL),
 	[33] = SETTING_ENTRY(0, 0, 1, "trackpad_relative_mode_deadzone", NULL),
-	[34] = SETTING_ENTRY(100, 25, 400, "trackpad_relative_mode_max_vel", NULL),
-	[35] = SETTING_ENTRY(80, 25, 100, "trackpad_relative_mode_invert_y", NULL),
+	[34] = OFW_SETTING_ENTRY(100, 25, 400, "olympus_grip_touch_percent", NULL),
+	[35] = OFW_SETTING_ENTRY(80, 25, 100, "olympus_grip_release_percent", NULL),
 	[36] = UNKNOWN_SETTING_ENTRY(0, 0, 100, "unknown_36", NULL),
 	[37] = OFW_SETTING_ENTRY(0, 0, 1, "rgbw_led_override_enabled", NULL),
 	[38] = UNKNOWN_SETTING_ENTRY(50, 1, 1000, "unknown_38", NULL),
@@ -395,7 +395,7 @@ static bool append_setting_triplet(uint8_t id, enum ibex_setting_kind kind, uint
 {
 	int16_t value;
 
-	if(*cursor + 3 > end || !ibex_setting_get_meta(id, kind, &value))
+	if(end - *cursor < 3 || !ibex_setting_get_meta(id, kind, &value))
 	{
 		return false;
 	}
@@ -470,10 +470,6 @@ bool ibex_settings_feature_response(const uint8_t *request, size_t request_len, 
 		case ID_GET_SETTINGS_MAXS:
 			return append_requested_kind(request, request_len, IBEX_SETTING_MAX, response,
 			                             response_capacity, response_len);
-		case ID_LOAD_DEFAULT_SETTINGS:
-		case ID_CLEAR_SETTINGS_VALUES:
-			ibex_settings_registry_reset_defaults();
-			return true;
 		default:
 			return false;
 	}
@@ -496,15 +492,23 @@ bool ibex_settings_feature_write(const uint8_t *request, size_t request_len)
 			{
 				return false;
 			}
-			for(size_t offset = 0; offset + 3 <= body_len; offset += 3)
+			if(body_len % 3 != 0)
+			{
+				return false;
+			}
+			for(size_t offset = 0; offset < body_len; offset += 3)
+			{
+				if(!validate_id(body[offset]))
+				{
+					return false;
+				}
+			}
+			for(size_t offset = 0; offset < body_len; offset += 3)
 			{
 				uint8_t id = body[offset];
 				int16_t value = (int16_t)sys_get_le16(&body[offset + 1]);
 
-				if(ibex_setting_set(id, value) != 0)
-				{
-					return false;
-				}
+				(void)ibex_setting_set(id, value);
 			}
 			return true;
 		case ID_LOAD_DEFAULT_SETTINGS:
