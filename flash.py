@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import argparse
 import ctypes
+import errno
 import json
 import os
 import stat
@@ -10,10 +11,11 @@ import sys
 import tempfile
 import time
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Any, Self
 
 if sys.platform == "darwin":
@@ -62,6 +64,7 @@ APPLICATION_START = 0x8000
 APPLICATION_HEADER_ADDRESS = 0x7CFE0
 FW_BEGIN_ATTEMPTS = 3
 FW_BEGIN_RETRY_DELAY_SECONDS = 2
+ISP_DISCOVERY_TIMEOUT_SECONDS = 15
 MESSAGE_UICR_PROVISION = 0x1238
 UICR_PROVISION_KEY = 0xE86DA4C7
 UICR_CUSTOMER_SIZE = 128
@@ -422,7 +425,10 @@ def open_hid_device(path: bytes | str | None) -> Any:
     except ImportError as exc:
         raise ToolError("ERROR: Missing hidapi Python module, install requirements.txt") from exc
     handle = hid.device()
-    handle.open_path(path)
+    try:
+        handle.open_path(path)
+    except OSError as exc:
+        raise ToolError(f"ERROR: Could not open HID device {path!r}: {exc}") from exc
     return handle
 
 
@@ -656,19 +662,12 @@ def cfw_nvs_write_image(
 
 
 def save_cfw_nvs_from_device(device: Device, *, verbose: bool = False) -> CfwNvsImage | None:
-    handle = None
-    try:
-        handle = open_hid_device(device.hid_path)
+    with open_update_hid_device(device) as handle:
         return cfw_nvs_read_image(handle, cfw_nvs_report_selection(device), verbose=verbose)
-    finally:
-        if handle is not None:
-            close_device(handle)
 
 
 def restore_cfw_nvs_to_device(device: Device, image: CfwNvsImage, *, verbose: bool = False) -> None:
-    handle = None
-    try:
-        handle = open_hid_device(device.hid_path)
+    with open_update_hid_device(device) as handle:
         report_id = cfw_nvs_report_selection(device)
         cfw_nvs_write_image(handle, report_id, image, verbose=verbose)
         hid_exchange(
@@ -678,9 +677,6 @@ def restore_cfw_nvs_to_device(device: Device, image: CfwNvsImage, *, verbose: bo
             expect_response=False,
             allow_disconnect=True,
         )
-    finally:
-        if handle is not None:
-            close_device(handle)
 
 
 def write_nvs_recovery_file(image: CfwNvsImage) -> Path:
@@ -702,17 +698,39 @@ def write_nvs_recovery_file(image: CfwNvsImage) -> Path:
     return path
 
 
-def read_runtime_identity(
-    handle: Any, pid: int, bcd_version: int, *, strict: bool = False
-) -> tuple[str | None, dict[str, int]]:
-    string_opcode, string_report, numeric_opcode, numeric_report = hid_report_selection(
-        pid, bcd_version
-    )
+def read_runtime_serial(handle: Any, opcode: int, report_id: int) -> str | None:
     try:
-        serial = read_hid_string(handle, string_opcode, string_report, 1)
-    except Exception:
-        serial = None
-    return serial, read_hid_numeric(handle, numeric_opcode, numeric_report, strict=strict)
+        return read_hid_string(handle, opcode, report_id, 1)
+    except (OSError, ToolError):
+        return None
+
+
+@contextmanager
+def open_update_hid_device(device: Device) -> Iterator[Any]:
+    pid = next((pid for pid, type_id in HID_PIDS.items() if type_id == device.type_id), None)
+    if pid is None or not device.updateable_connection or device.serial_number is None:
+        raise ToolError("ERROR: A provisioned device on a direct USB connection is required")
+    handle = open_hid_device(device.hid_path)
+    try:
+        import hid
+
+        if not any(e["path"] == device.hid_path for e in hid.enumerate(VALVE_VID, pid)):
+            raise ToolError(f"ERROR: The selected {device.name} USB path has changed")
+        string_opcode, string_report, _, _ = hid_report_selection(pid, device.bcd_version)
+        serial = read_runtime_serial(handle, string_opcode, string_report)
+        if serial is None:
+            serial = provisioned_serial(handle.get_serial_number_string())
+        if serial != device.serial_number:
+            raise ToolError(
+                f"ERROR: The selected USB device no longer matches {device.serial_number}"
+            )
+        yield handle
+    except OSError as exc:
+        raise ToolError(
+            f"ERROR: USB communication failed for {device.serial_number}: {exc}"
+        ) from exc
+    finally:
+        close_device(handle)
 
 
 def hid_interface_groups(entries: Iterable[dict]) -> Iterable[list[dict]]:
@@ -723,7 +741,9 @@ def hid_interface_groups(entries: Iterable[dict]) -> Iterable[list[dict]]:
             continue
         # hidraw exposes the USB parent shared by a unit's HID interfaces.
         usb_parent = None
-        if os.fsdecode(path).startswith("/dev/hidraw"):
+        if entry.get("product_id") != PID_TRITON_BLE and os.fsdecode(path).startswith(
+            "/dev/hidraw"
+        ):
             hidraw = Path("/sys/class/hidraw", Path(os.fsdecode(path)).name, "device").resolve()
             usb_parent = next((p for p in hidraw.parents if (p / "idVendor").is_file()), None)
         serial = provisioned_serial(entry.get("serial_number"))
@@ -755,14 +775,20 @@ def enumerate_hid_devices(*, info_only: bool = False, verbose: bool = False) -> 
         except Exception:
             continue
         for group in hid_interface_groups(entries):
+            bcd_version = int(group[0].get("release_number") or 0)
+            string_opcode, string_report, numeric_opcode, numeric_report = hid_report_selection(
+                pid, bcd_version
+            )
+            serial = None
             for entry in group:
                 path = entry["path"]
-                bcd_version = int(entry.get("release_number") or 0)
                 try:
                     handle = open_hid_device(path)
                     try:
-                        serial, attrs = read_runtime_identity(
-                            handle, pid, bcd_version, strict=info_only
+                        if serial is None:
+                            serial = read_runtime_serial(handle, string_opcode, string_report)
+                        attrs = read_hid_numeric(
+                            handle, numeric_opcode, numeric_report, strict=info_only
                         )
                     finally:
                         close_device(handle)
@@ -837,9 +863,7 @@ def read_paired_esb_controller(
 
 
 def send_hid_reboot_to_bootloader(device: Device) -> None:
-    handle = None
-    try:
-        handle = open_hid_device(device.hid_path)
+    with open_update_hid_device(device) as handle:
         report_id = 0x02 if device.fw_class == "proteus" and device.bcd_version == 2 else 0x01
         # A successful reboot can disconnect USB before hidapi observes the
         # control-transfer completion, which it reports as a write failure.
@@ -850,9 +874,6 @@ def send_hid_reboot_to_bootloader(device: Device) -> None:
             expect_response=False,
             allow_disconnect=True,
         )
-    finally:
-        if handle is not None:
-            close_device(handle)
 
 
 def send_hid_normal_reboot(device: Device) -> None:
@@ -985,9 +1006,12 @@ def _check_serial_port_holders(fd: int) -> None:
 class BootloaderConnection:
     """Track whether FW_BEGIN succeeded on this serial connection."""
 
-    def __init__(self, serial_port: Any, *, kernel_exclusive: bool = False):
+    def __init__(
+        self, serial_port: Any, *, kernel_exclusive: bool = False, deadline: float | None = None
+    ):
         self.serial_port = serial_port
         self.firmware_started = False
+        self.deadline = deadline
         self._kernel_exclusive = False
         if kernel_exclusive:
             import fcntl
@@ -1005,9 +1029,20 @@ class BootloaderConnection:
                 raise
 
     def read(self, size: int) -> bytes:
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                return b""
+            if self.serial_port.timeout is None or remaining < self.serial_port.timeout:
+                self.serial_port.timeout = remaining
         return self.serial_port.read(size)
 
     def write(self, data: bytes) -> int:
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise BootloaderTimeoutError()
+            self.serial_port.write_timeout = min(1.0, remaining)
         written = self.serial_port.write(data)
         if written != len(data):
             raise ToolError("ERROR: Short bootloader serial write")
@@ -1177,14 +1212,14 @@ def detect_bootloader_class(port_info: Any) -> str | None:
     return None
 
 
-def list_bootloader_ports(verbose: bool = False) -> list[tuple[str, str]]:
+def list_bootloader_ports(verbose: bool = False, *, settle: bool = True) -> list[tuple[str, str]]:
     try:
         from serial.tools import list_ports
     except ImportError as exc:
         raise ToolError("ERROR: Missing pyserial Python module, install requirements.txt") from exc
 
     ports = list(list_ports.comports())
-    if any(detect_bootloader_class(port) == "proteus" for port in ports):
+    if settle and any(detect_bootloader_class(port) == "proteus" for port in ports):
         time.sleep(5)
         ports = list(list_ports.comports())
     result: list[tuple[str, str]] = []
@@ -1195,37 +1230,56 @@ def list_bootloader_ports(verbose: bool = False) -> list[tuple[str, str]]:
     return result
 
 
-def open_serial_port(port_name: str, *, verbose: bool = False) -> BootloaderConnection:
+def open_serial_port(
+    port_name: str, *, verbose: bool = False, deadline: float | None = None
+) -> BootloaderConnection:
     try:
         import serial
     except ImportError as exc:
         raise ToolError("ERROR: Missing pyserial Python module, install requirements.txt") from exc
-    last_exc: Exception | None = None
-    for _ in range(10):
+    options: dict[str, Any] = {"exclusive": True} if os.name == "posix" else {}
+    attempts_left = 10
+    timeout = 60.0
+    if deadline is not None:
+        attempts_left = 1
+        timeout = min(1.0, deadline - time.monotonic())
+        if timeout <= 0:
+            raise BootloaderTimeoutError()
+    while True:
         try:
-            options = {"exclusive": True} if os.name == "posix" else {}
             return BootloaderConnection(
-                serial.Serial(port_name, timeout=60, **options),
+                serial.Serial(port_name, timeout=timeout, **options),
                 kernel_exclusive=sys.platform.startswith("linux"),
+                deadline=deadline,
             )
         except ToolError:
             raise
         except Exception as exc:
-            last_exc = exc
+            attempts_left -= 1
+            permission_denied = isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (
+                errno.EACCES,
+                errno.EPERM,
+            )
+            if attempts_left == 0 or permission_denied:
+                raise ToolError(
+                    f"ERROR: Could not open bootloader port {port_name}: {exc}"
+                ) from exc
             time.sleep(2)
-    raise ToolError("ERROR: Couldn't open BL comport") from last_exc
 
 
-def query_boot_info(port_name: str, fw_class: str, *, verbose: bool = False) -> BootInfo:
-    port = open_serial_port(port_name, verbose=verbose)
+def read_boot_info(port: Any, port_name: str, fw_class: str, *, verbose: bool = False) -> BootInfo:
+    response = bootloader_command(port, MESSAGE_INFO, verbose=verbose)
+    return parse_boot_info_response(port_name, fw_class, response)
+
+
+def query_boot_info(
+    port_name: str, fw_class: str, *, verbose: bool = False, deadline: float | None = None
+) -> BootInfo:
+    port = open_serial_port(port_name, verbose=verbose, deadline=deadline)
     try:
-        response = bootloader_command(port, MESSAGE_INFO, verbose=verbose)
-        return parse_boot_info_response(port_name, fw_class, response)
+        return read_boot_info(port, port_name, fw_class, verbose=verbose)
     finally:
-        try:
-            port.close()
-        except Exception:
-            pass
+        close_serial_port(port)
 
 
 def close_serial_port(port: Any) -> None:
@@ -1242,24 +1296,33 @@ def reset_serial_input(port: Any) -> None:
         pass
 
 
-def bootloader_begin_firmware(port_name: str, port: Any, *, verbose: bool = False) -> Any:
+@contextmanager
+def bootloader_firmware_session(
+    port_name: str, fw_class: str, expected_serial: str | None, *, verbose: bool = False
+) -> Iterator[BootloaderConnection]:
     for attempt in range(1, FW_BEGIN_ATTEMPTS + 1):
+        port = open_serial_port(port_name, verbose=verbose)
         try:
-            bootloader_command(port, MESSAGE_FW_BEGIN, verbose=verbose)
-            return port
-        except BootloaderReadError as exc:
-            close_serial_port(port)
-            if attempt >= FW_BEGIN_ATTEMPTS:
-                raise
-            out(f"WARNING: {exc}; retrying erase " f"({attempt + 1}/{FW_BEGIN_ATTEMPTS})")
-            time.sleep(FW_BEGIN_RETRY_DELAY_SECONDS)
-            port = open_serial_port(port_name, verbose=verbose)
             reset_serial_input(port)
-        except BaseException:
+            if class_for_port(port_name) != fw_class:
+                raise ToolError(f"ERROR: {port_name} is not a {fw_class} bootloader")
+            info = read_boot_info(port, port_name, fw_class, verbose=verbose)
+            if expected_serial is not None and info.unit_serial != expected_serial:
+                raise ToolError(f"ERROR: {port_name} no longer matches serial {expected_serial}")
+            expected_serial = info.unit_serial
+            out("ERASING")
+            try:
+                bootloader_command(port, MESSAGE_FW_BEGIN, verbose=verbose)
+            except BootloaderReadError as exc:
+                if attempt == FW_BEGIN_ATTEMPTS or expected_serial is None:
+                    raise
+                out(f"WARNING: {exc}; retrying erase ({attempt + 1}/{FW_BEGIN_ATTEMPTS})")
+            else:
+                yield port
+                return
+        finally:
             close_serial_port(port)
-            raise
-
-    return port
+        time.sleep(FW_BEGIN_RETRY_DELAY_SECONDS)
 
 
 def enumerate_bootloader_devices(*, verbose: bool = False) -> list[Device]:
@@ -1290,16 +1353,18 @@ def discover_devices(*, verbose: bool = False) -> list[Device]:
 
 
 def flash_bootloader_port(
-    port_name: str, firmware: FirmwareImage, *, verbose: bool = False
+    port_name: str,
+    firmware: FirmwareImage,
+    *,
+    expected_serial: str | None = None,
+    verbose: bool = False,
 ) -> None:
     if len(firmware.payload) > APPLICATION_HEADER_ADDRESS - APPLICATION_START:
         raise ToolError("ERROR: Firmware payload exceeds the application area; refusing to erase")
-    port = open_serial_port(port_name, verbose=verbose)
-    try:
-        reset_serial_input(port)
-        out(f"PROGRAMMING: {firmware.path}")
-        out("ERASING")
-        port = bootloader_begin_firmware(port_name, port, verbose=verbose)
+    out(f"PROGRAMMING: {firmware.path}")
+    with bootloader_firmware_session(
+        port_name, firmware.fw_class, expected_serial, verbose=verbose
+    ) as port:
         total = len(firmware.payload)
         sent = 0
         # The bootloader parser accepts at most 0x8003 decoded bytes. Keep the
@@ -1315,8 +1380,6 @@ def flash_bootloader_port(
         out("RESETTING")
         bootloader_command(port, MESSAGE_RESET, verbose=verbose)
         out("SUCCESS")
-    finally:
-        close_serial_port(port)
 
 
 def load_config_for_args(args: argparse.Namespace, *, required: bool = False) -> Config | None:
@@ -1504,46 +1567,48 @@ def flash_device(device: Device, firmware: FirmwareImage, args: argparse.Namespa
         )
     if device.serial_number is None:
         raise ToolError("ERROR: Automatic update requires a provisioned serial number")
-    if device.transport == "serial":
-        if not device.bootloader_port:
-            raise ToolError("ERROR: Couldn't open BL comport")
-        flash_bootloader_port(device.bootloader_port, firmware, verbose=args.verbose)
-        return
-
-    # Only Ibex has custom firmware for now.
-    image = (
-        save_cfw_nvs_from_device(device, verbose=args.verbose)
-        if device.fw_class == "ibex"
-        else None
-    )
-    if image is not None:
-        backup_path = write_nvs_recovery_file(image)
-        out(
-            f"SAVED CFW SETTINGS for {device.serial_number}: {backup_path} ({len(image.data)} bytes)"
+    if device.fw_class != firmware.fw_class:
+        raise ToolError(f"ERROR: Firmware class {firmware.fw_class} does not match {device.name}")
+    image = None
+    backup_path = None
+    if device.transport != "serial" and device.fw_class == "ibex":
+        image = save_cfw_nvs_from_device(device, verbose=args.verbose)
+        if image is not None:
+            backup_path = write_nvs_recovery_file(image)
+            out(
+                f"SAVED CFW SETTINGS for {device.serial_number}: {backup_path} ({len(image.data)} bytes)"
+            )
+    try:
+        if device.transport != "serial":
+            send_hid_reboot_to_bootloader(device)
+        bl = find_bootloader_by_serial(
+            device.serial_number,
+            args.verbose,
+            expected_class=device.fw_class,
+            timeout=ISP_DISCOVERY_TIMEOUT_SECONDS,
         )
-    send_hid_reboot_to_bootloader(device)
-    time.sleep(4)
-    for bl in enumerate_bootloader_devices(verbose=args.verbose):
-        if bl.serial_number == device.serial_number:
-            flash_bootloader_port(bl.bootloader_port or "", firmware, verbose=args.verbose)
-            if image is not None:
-                restored = wait_for_hid_device(
-                    device.serial_number,
-                    device.fw_class,
-                    timeout=CFW_NVS_RESTORE_HID_TIMEOUT_SECONDS,
-                    verbose=args.verbose,
-                )
-                restore_cfw_nvs_to_device(restored, image, verbose=args.verbose)
-                out("RESTORED CFW SETTINGS")
-                try:
-                    backup_path.unlink()
-                except OSError as exc:
-                    out(f"WARNING: Could not remove verified settings backup {backup_path}: {exc}")
-                time.sleep(CFW_NVS_REBOOT_DELAY_SECONDS)
-            return
-    raise ToolError(
-        f"ERROR: No device with serial number: {provisioned_text(device.serial_number)}"
-    )
+        flash_bootloader_port(
+            bl.port, firmware, expected_serial=device.serial_number, verbose=args.verbose
+        )
+        if image is not None:
+            restored = wait_for_hid_device(
+                device.serial_number,
+                device.fw_class,
+                timeout=CFW_NVS_RESTORE_HID_TIMEOUT_SECONDS,
+                verbose=args.verbose,
+            )
+            restore_cfw_nvs_to_device(restored, image, verbose=args.verbose)
+    except BaseException:
+        if backup_path is not None:
+            print(f"Settings backup retained at {backup_path}", file=sys.stderr)
+        raise
+    if backup_path is not None:
+        out("RESTORED CFW SETTINGS")
+        try:
+            backup_path.unlink()
+        except OSError as exc:
+            print(f"WARNING: Could not remove verified settings backup {backup_path}: {exc}", file=sys.stderr)
+        time.sleep(CFW_NVS_REBOOT_DELAY_SECONDS)
 
 
 def cmd_update(args: argparse.Namespace) -> int:
@@ -1702,19 +1767,44 @@ def cmd_bl_list(args: argparse.Namespace) -> int:
     return 0
 
 
-def find_bootloader_by_serial(serial: str, verbose: bool = False) -> BootInfo:
+def find_bootloader_by_serial(
+    serial: str,
+    verbose: bool = False,
+    *,
+    expected_class: str | None = None,
+    timeout: float | None = None,
+) -> BootInfo:
     if provisioned_serial(serial) is None:
         raise ToolError("ERROR: Bootloader selection requires a provisioned serial number")
-    match = None
-    for port_name, fw_class in list_bootloader_ports(verbose):
-        info = query_boot_info(port_name, fw_class, verbose=verbose)
-        if info.unit_serial == serial:
-            if match is not None:
-                raise ToolError(f"ERROR: Multiple bootloaders have serial number {serial}")
-            match = info
-    if match is not None:
-        return match
-    raise ToolError(f"ERROR: No device with serial number: {serial}")
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        match = None
+        error = None
+        for port_name, fw_class in list_bootloader_ports(verbose, settle=deadline is None):
+            if expected_class is not None and expected_class != fw_class:
+                continue
+            try:
+                info = query_boot_info(port_name, fw_class, verbose=verbose, deadline=deadline)
+            except (ToolError, OSError) as exc:
+                # An unidentified candidate might have the same serial.
+                if deadline is None:
+                    raise ToolError(f"ERROR: Could not identify {port_name}: {exc}") from exc
+                error = exc
+                break
+            if info.unit_serial == serial:
+                if match is not None:
+                    raise ToolError(f"ERROR: Multiple bootloaders have serial number {serial}")
+                match = info
+        if error is None and match is not None:
+            return match
+        if deadline is None:
+            raise ToolError(f"ERROR: No bootloader with serial number {serial}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            detail = f": {error}" if error is not None else ""
+            label = f"{expected_class} bootloader" if expected_class else "bootloader"
+            raise ToolError(f"ERROR: Timed out identifying {label} {serial}{detail}")
+        time.sleep(min(0.25, remaining))
 
 
 def class_for_port(port_name: str, verbose: bool = False) -> str | None:
@@ -1774,7 +1864,7 @@ def cmd_bl_flash(args: argparse.Namespace) -> int:
         device_class=fw_class,
         verbose=args.verbose,
     )
-    flash_bootloader_port(port_name, fw, verbose=args.verbose)
+    flash_bootloader_port(port_name, fw, expected_serial=args.serial, verbose=args.verbose)
     return 0
 
 

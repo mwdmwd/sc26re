@@ -107,12 +107,34 @@ class DeviceSelectionTests(unittest.TestCase):
         hid.enumerate.side_effect = lambda vid, pid: entries if pid == flash.PID_TRITON_USB else []
         with (
             mock.patch.dict("sys.modules", hid=hid),
-            mock.patch.object(flash, "read_runtime_identity", return_value=("unit", {})),
+            mock.patch.object(flash, "read_hid_string", return_value="unit"),
+            mock.patch.object(flash, "read_hid_numeric", return_value={}),
             mock.patch.object(flash, "send_hid_reboot_to_bootloader") as reboot,
             self.assertRaisesRegex(flash.ToolError, "Multiple updateable devices"),
         ):
             flash.cmd_enter_bl(argparse.Namespace(serial="unit", verbose=False))
         reboot.assert_not_called()
+
+    def test_erase_retry_checks_the_reopened_port(self) -> None:
+        first, replacement = mock.Mock(), mock.Mock()
+        with (
+            mock.patch.object(flash, "class_for_port", return_value="ibex"),
+            mock.patch.object(flash, "open_serial_port", side_effect=[first, replacement]),
+            mock.patch.object(
+                flash,
+                "read_boot_info",
+                side_effect=[mock.Mock(unit_serial="unit"), mock.Mock(unit_serial="other")],
+            ),
+            mock.patch.object(
+                flash, "bootloader_command", side_effect=flash.BootloaderTimeoutError()
+            ) as erase,
+            mock.patch.object(flash.time, "sleep"),
+            mock.patch.object(flash, "out"),
+            self.assertRaisesRegex(flash.ToolError, "no longer matches"),
+        ):
+            with flash.bootloader_firmware_session("isp", "ibex", "unit"):
+                self.fail("Unexpected programming session")
+        erase.assert_called_once_with(first, flash.MESSAGE_FW_BEGIN, verbose=False)
 
 
 class UpdateBackupTests(unittest.TestCase):
@@ -130,8 +152,10 @@ class UpdateBackupTests(unittest.TestCase):
 
     def test_failed_backup_stops_before_reboot(self) -> None:
         with (
+            mock.patch.object(flash, "open_update_hid_device"),
+            mock.patch.object(flash, "cfw_nvs_read_info", return_value=(8, 4)),
             mock.patch.object(
-                flash, "save_cfw_nvs_from_device", side_effect=flash.ToolError("read failed")
+                flash, "cfw_nvs_read_chunk", side_effect=[bytes(4), flash.ToolError("read failed")]
             ),
             mock.patch.object(flash, "send_hid_reboot_to_bootloader") as reboot,
             self.assertRaisesRegex(flash.ToolError, "read failed"),
@@ -139,20 +163,26 @@ class UpdateBackupTests(unittest.TestCase):
             flash.flash_device(self.device, mock.Mock(fw_class="ibex"), self.args)
         reboot.assert_not_called()
 
-    def test_failed_restore_keeps_raw_recovery_file(self) -> None:
+    def test_recovery_file_lasts_until_verified_restore(self) -> None:
         image = flash.CfwNvsImage(b"settings", 4)
-        bootloader = flash.Device.from_type(flash.TYPE_TRITON_BL, "unit", bootloader_port="isp")
+        info = mock.Mock(port="isp", unit_serial="unit")
         with (
             tempfile.TemporaryDirectory() as directory,
             chdir(directory),
             mock.patch.object(flash, "save_cfw_nvs_from_device", return_value=image),
             mock.patch.object(flash, "send_hid_reboot_to_bootloader"),
-            mock.patch.object(flash, "enumerate_bootloader_devices", return_value=[bootloader]),
-            mock.patch.object(flash, "flash_bootloader_port"),
+            mock.patch.object(
+                flash,
+                "list_bootloader_ports",
+                side_effect=[[("puck", "proteus")], [("puck", "proteus"), ("isp", "ibex")]],
+            ),
+            mock.patch.object(flash, "query_boot_info", return_value=info) as query,
+            mock.patch.object(flash, "flash_bootloader_port") as program,
             mock.patch.object(flash, "wait_for_hid_device", return_value=self.device),
             mock.patch.object(
                 flash, "restore_cfw_nvs_to_device", side_effect=flash.ToolError("verify failed")
-            ),
+            ) as restore,
+            redirect_stderr(io.StringIO()) as errors,
             mock.patch.object(flash.time, "sleep"),
             mock.patch.object(flash, "out"),
         ):
@@ -160,6 +190,14 @@ class UpdateBackupTests(unittest.TestCase):
                 flash.flash_device(self.device, mock.Mock(fw_class="ibex"), self.args)
             (backup,) = Path(directory).glob("*.bin")
             self.assertEqual(backup.read_bytes(), image.data)
+            self.assertIn(str(backup), errors.getvalue())
+            query.assert_called_once_with("isp", "ibex", verbose=False, deadline=mock.ANY)
+            program.assert_called_once_with("isp", mock.ANY, expected_serial="unit", verbose=False)
+
+            restore.side_effect = None
+            with mock.patch.object(flash, "find_bootloader_by_serial", return_value=info):
+                flash.flash_device(self.device, mock.Mock(fw_class="ibex"), self.args)
+            self.assertEqual(list(Path(directory).glob("*.bin")), [backup])
 
 
 if __name__ == "__main__":
