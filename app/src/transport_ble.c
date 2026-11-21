@@ -127,7 +127,9 @@ static atomic_t lizard_input_queue_draining;
 static K_MUTEX_DEFINE(ble_state_mutex);
 static K_MUTEX_DEFINE(ble_lifecycle_mutex);
 static void ble_pairing_expiry_handler(struct k_work *work);
-K_WORK_DELAYABLE_DEFINE(ble_pairing_expiry_work, ble_pairing_expiry_handler);
+static void ble_restart_advertising_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(ble_pairing_expiry_work, ble_pairing_expiry_handler);
+static K_WORK_DELAYABLE_DEFINE(ble_restart_advertising_work, ble_restart_advertising_handler);
 
 VALVE_REPORT(input_40, 0x40, HIDS_INPUT, 5);
 VALVE_REPORT(input_41, 0x41, HIDS_INPUT, 8);
@@ -536,14 +538,10 @@ static void add_bond_to_filter(const struct bt_bond_info *info, void *user_data)
 	}
 }
 
+/* Called with ble_state_mutex held. */
 static bool ble_advertising_allowed(void)
 {
-	bool allowed;
-
-	k_mutex_lock(&ble_state_mutex, K_FOREVER);
-	allowed = ble_started && !ble_advertising_suspended && active_conn == NULL;
-	k_mutex_unlock(&ble_state_mutex);
-	return allowed;
+	return ble_started && !ble_advertising_suspended && active_conn == NULL;
 }
 
 static int ble_start_advertising_locked(void)
@@ -554,7 +552,10 @@ static int ble_start_advertising_locked(void)
 	const char *device_name = bt_get_name();
 	int err;
 
-	if(!ble_advertising_allowed())
+	k_mutex_lock(&ble_state_mutex, K_FOREVER);
+	bool allowed = ble_advertising_allowed();
+	k_mutex_unlock(&ble_state_mutex);
+	if(!allowed)
 	{
 		return 0;
 	}
@@ -597,8 +598,9 @@ static int ble_start_advertising_locked(void)
 	};
 
 	adv_param.id = ble_identity;
-	return bt_le_adv_start(&adv_param, advertising, ARRAY_SIZE(advertising), scan_response,
-	                       ARRAY_SIZE(scan_response));
+	err = bt_le_adv_start(&adv_param, advertising, ARRAY_SIZE(advertising), scan_response,
+	                      ARRAY_SIZE(scan_response));
+	return err == -EALREADY ? 0 : err;
 }
 
 static void ble_stop_advertising_locked(void)
@@ -973,65 +975,52 @@ static void ble_disconnected_cb(struct bt_conn *conn, uint8_t reason)
 	}
 }
 
+static int ble_advertise_or_retry_locked(bool initializing)
+{
+	int err = ble_start_advertising_locked();
+	if(!err || (initializing && err != -ENOMEM))
+	{
+		return err;
+	}
+
+	LOG_WRN("BLE advertising failed: %d", err);
+	k_mutex_lock(&ble_state_mutex, K_FOREVER);
+	if(ble_advertising_allowed())
+	{
+		ble_restart_after_recycle = true;
+		(void)k_work_reschedule(&ble_restart_advertising_work,
+		                        K_MSEC(BLE_ADVERTISING_RETRY_DELAY_MS));
+	}
+	k_mutex_unlock(&ble_state_mutex);
+	/* A connection object still being recycled can delay initial advertising. */
+	return initializing ? 0 : err;
+}
+
 static void ble_restart_advertising_handler(struct k_work *work)
 {
 	bool restart;
-	bool retry;
-	int err;
+
+	ARG_UNUSED(work);
 
 	k_mutex_lock(&ble_lifecycle_mutex, K_FOREVER);
 	k_mutex_lock(&ble_state_mutex, K_FOREVER);
-	restart = ble_started &&
-	          ble_restart_after_recycle &&
-	          !ble_advertising_suspended &&
-	          active_conn == NULL;
+	restart = ble_restart_after_recycle && ble_advertising_allowed();
 	if(restart)
 	{
 		ble_restart_after_recycle = false;
 	}
 	k_mutex_unlock(&ble_state_mutex);
 
-	if(!restart)
+	if(restart)
 	{
-		k_mutex_unlock(&ble_lifecycle_mutex);
-		return;
-	}
-	err = ble_start_advertising_locked();
-	if(err == -EALREADY)
-	{
-		err = 0;
-	}
-	if(err)
-	{
-		LOG_ERR("failed to restart BLE advertising: %d", err);
-		k_mutex_lock(&ble_state_mutex, K_FOREVER);
-		retry = ble_started && !ble_advertising_suspended && active_conn == NULL;
-		if(retry)
-		{
-			ble_restart_after_recycle = true;
-		}
-		k_mutex_unlock(&ble_state_mutex);
-	}
-	else
-	{
-		retry = false;
+		(void)ble_advertise_or_retry_locked(false);
 	}
 	k_mutex_unlock(&ble_lifecycle_mutex);
-
-	if(retry)
-	{
-		(void)k_work_reschedule(k_work_delayable_from_work(work),
-		                        K_MSEC(BLE_ADVERTISING_RETRY_DELAY_MS));
-	}
 }
-
-K_WORK_DELAYABLE_DEFINE(ble_restart_advertising_work, ble_restart_advertising_handler);
 
 static void ble_pairing_expiry_handler(struct k_work *work)
 {
 	struct bt_conn *conn = NULL;
-	bool retry = false;
-	int err = 0;
 
 	ARG_UNUSED(work);
 
@@ -1063,34 +1052,13 @@ static void ble_pairing_expiry_handler(struct k_work *work)
 	else if(conn == NULL)
 	{
 		ble_stop_advertising_locked();
-		err = ble_start_advertising_locked();
-		if(err == -EALREADY)
-		{
-			err = 0;
-		}
-		if(err)
-		{
-			LOG_ERR("failed to enter bonded advertising after pairing expiry: %d", err);
-			k_mutex_lock(&ble_state_mutex, K_FOREVER);
-			retry = ble_started && !ble_advertising_suspended && active_conn == NULL;
-			if(retry)
-			{
-				ble_restart_after_recycle = true;
-			}
-			k_mutex_unlock(&ble_state_mutex);
-		}
+		(void)ble_advertise_or_retry_locked(false);
 	}
 	if(conn != NULL)
 	{
 		bt_conn_unref(conn);
 	}
 	k_mutex_unlock(&ble_lifecycle_mutex);
-
-	if(retry)
-	{
-		(void)k_work_reschedule(&ble_restart_advertising_work,
-		                        K_MSEC(BLE_ADVERTISING_RETRY_DELAY_MS));
-	}
 }
 
 static void ble_recycled_cb(void)
@@ -1122,7 +1090,6 @@ BT_CONN_CB_DEFINE(ble_conn_cbs) = {
 int transport_ble_init(void)
 {
 	uint8_t selected_id;
-	bool retry_advertising;
 	int64_t pairing_delay_ms;
 	int err = 0;
 
@@ -1188,24 +1155,8 @@ int transport_ble_init(void)
 	ble_started = true;
 	k_mutex_unlock(&ble_state_mutex);
 	LOG_INF("starting \"%s\" on identity %u with Valve HID map", bt_get_name(), selected_id);
-	err = ble_start_advertising_locked();
-	if(err == -ENOMEM)
-	{
-		k_mutex_lock(&ble_state_mutex, K_FOREVER);
-		retry_advertising = ble_started && active_conn == NULL;
-		if(retry_advertising)
-		{
-			ble_restart_after_recycle = true;
-		}
-		k_mutex_unlock(&ble_state_mutex);
-		if(retry_advertising)
-		{
-			(void)k_work_reschedule(&ble_restart_advertising_work,
-			                        K_MSEC(BLE_ADVERTISING_RETRY_DELAY_MS));
-		}
-		err = 0;
-	}
-	else if(err)
+	err = ble_advertise_or_retry_locked(true);
+	if(err)
 	{
 		k_mutex_lock(&ble_state_mutex, K_FOREVER);
 		ble_started = false;
@@ -1286,7 +1237,7 @@ int transport_ble_clear_bonds(uint8_t id)
 	{
 		ble_advertising_suspended = false;
 	}
-	restart_advertising = ble_started && active_conn == NULL;
+	restart_advertising = ble_advertising_allowed();
 	if(restart_advertising)
 	{
 		ble_restart_after_recycle = false;
@@ -1294,27 +1245,10 @@ int transport_ble_clear_bonds(uint8_t id)
 	k_mutex_unlock(&ble_state_mutex);
 	if(restart_advertising)
 	{
-		advertising_err = ble_start_advertising_locked();
-		if(advertising_err)
+		advertising_err = ble_advertise_or_retry_locked(false);
+		if(!err)
 		{
-			bool retry;
-
-			k_mutex_lock(&ble_state_mutex, K_FOREVER);
-			retry = ble_started && !ble_advertising_suspended && active_conn == NULL;
-			if(retry)
-			{
-				ble_restart_after_recycle = true;
-			}
-			k_mutex_unlock(&ble_state_mutex);
-			if(!err)
-			{
-				err = advertising_err;
-			}
-			if(retry)
-			{
-				(void)k_work_reschedule(&ble_restart_advertising_work,
-				                        K_MSEC(BLE_ADVERTISING_RETRY_DELAY_MS));
-			}
+			err = advertising_err;
 		}
 	}
 
