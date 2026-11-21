@@ -919,6 +919,7 @@ static bool feature_request_expects_response(const uint8_t *request)
 		case VALVE_FEATURE_GET_SETTINGS_DEFAULTS:
 		case VALVE_FEATURE_GET_DEVICE_INFO:
 		case VALVE_FEATURE_GET_STRING_ATTRIBUTE:
+		case VALVE_FEATURE_CHECK_GYRO_FW_LOAD:
 		case VALVE_FEATURE_GET_CHIPID:
 		case VALVE_FEATURE_GET_SYSTEM_INFO:
 		case VALVE_FEATURE_READ_SETTING:
@@ -1033,10 +1034,7 @@ static bool handle_host_poll(const struct valve_esb_payload *payload)
 			}
 			case ESB_APP_HAPTICS:
 			{
-				if(haptics_handle_output_report(0, body, body_len) != 0)
-				{
-					return false;
-				}
+				(void)haptics_handle_output_report(0, body, body_len);
 				break;
 			}
 		}
