@@ -24,16 +24,19 @@ SEARCH_DIRS := \
 	$(STEAM_FETCH_DIR)
 
 .PHONY: firmware
-firmware: fetch-firmware verify-firmware
+firmware: fetch-firmware
+	$(MAKE) --no-print-directory -f Makefile.steam-fetch verify-firmware
 
 .PHONY: updater
 updater: fetch-updater
 
 .PHONY: fetch-firmware
-fetch-firmware: fetch-steam-client copy-firmware
+fetch-firmware: fetch-steam-client
+	$(call copy-files,$(FIRMWARES))
 
 .PHONY: fetch-updater
-fetch-updater: fetch-steam-client copy-updater
+fetch-updater: fetch-steam-client
+	$(call copy-files,$(UPDATER_FILES))
 
 # Steam Controller firmware is currently shipped in the Steam client update
 # packages under bin/hardwareupdater. Steam Client itself is app 7, but it is a
@@ -48,8 +51,8 @@ fetch-steam-client:
 		echo "run: make refresh-steam-client-manifest" >&2; \
 		exit 1; \
 	fi; \
-	./scripts/steam-client-manifest.py "$(CLIENT_MANIFEST_FILE)" $(CLIENT_HARDWARE_PACKAGES) | \
-	while read -r pkg archive expected_sha; do \
+	packages=$$(./scripts/steam-client-manifest.py "$(CLIENT_MANIFEST_FILE)" $(CLIENT_HARDWARE_PACKAGES)); \
+	printf '%s\n' "$$packages" | while read -r pkg archive expected_sha; do \
 		if [ -z "$$pkg" ] || [ -z "$$archive" ] || [ -z "$$expected_sha" ]; then \
 			echo "missing package $$pkg in $(CLIENT_MANIFEST_FILE)" >&2; \
 			exit 1; \
@@ -66,10 +69,9 @@ refresh-steam-client-manifest:
 	mkdir -p "$(dir $(CLIENT_MANIFEST_FILE))"
 	curl -fsSL "$(CLIENT_UPDATE_URL)/$(CLIENT_MANIFEST)" -o "$(CLIENT_MANIFEST_FILE)"
 
-.PHONY: copy-firmware
-copy-firmware:
+define copy-files
 	@set -eu; \
-	for f in $(FIRMWARES); do \
+	for f in $(1); do \
 		src=$$(find -L $(SEARCH_DIRS) -type f -name "$$f" -print -quit 2>/dev/null || true); \
 		if [ -z "$$src" ]; then \
 			echo "missing $$f; looked in: $(SEARCH_DIRS)" >&2; \
@@ -82,23 +84,13 @@ copy-firmware:
 		fi; \
 		echo "$$f <- $$src"; \
 	done
+endef
 
-.PHONY: copy-updater
+.PHONY: copy-firmware copy-updater
+copy-firmware:
+	$(call copy-files,$(FIRMWARES))
 copy-updater:
-	@set -eu; \
-	for f in $(UPDATER_FILES); do \
-		src=$$(find -L $(SEARCH_DIRS) -type f -name "$$f" -print -quit 2>/dev/null || true); \
-		if [ -z "$$src" ]; then \
-			echo "missing $$f; looked in: $(SEARCH_DIRS)" >&2; \
-			exit 1; \
-		fi; \
-		if [ "$$src" = "./$$f" ] || [ "$$src" = "$$PWD/$$f" ]; then \
-			:; \
-		else \
-			cp -f "$$src" "$$f"; \
-		fi; \
-		echo "$$f <- $$src"; \
-	done
+	$(call copy-files,$(UPDATER_FILES))
 
 .PHONY: verify-firmware
 verify-firmware:
