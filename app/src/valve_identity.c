@@ -2,8 +2,10 @@
 #include <ctype.h>
 #include <string.h>
 
+#include <stdbool.h>
 #include <zephyr/drivers/hwinfo.h>
-#include <zephyr/kernel.h>
+#include <zephyr/init.h>
+#include <zephyr/sys/util.h>
 
 #include "valve_identity.h"
 
@@ -15,7 +17,8 @@
 static char unit_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE + 1];
 static char board_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE + 1];
 static char synthetic_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE + 1];
-static bool synthetic_serial_valid;
+static const char *unit = VALVE_IDENTITY_SERIAL_PLACEHOLDER;
+static const char *board = VALVE_IDENTITY_SERIAL_PLACEHOLDER;
 
 static bool valid_ofw_serial(const char *serial)
 {
@@ -72,18 +75,12 @@ static void format_non_ibex_serial(uint32_t hash)
 		synthetic_serial[5 + i] = hex[(hash >> ((7 - i) * 4)) & 0xf];
 	}
 	synthetic_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE] = '\0';
-	synthetic_serial_valid = true;
 }
 
 static const char *non_ibex_serial(void)
 {
 	uint8_t id[16];
 	ssize_t id_len;
-
-	if(synthetic_serial_valid)
-	{
-		return synthetic_serial;
-	}
 
 	if(!IS_ENABLED(CONFIG_HWINFO))
 	{
@@ -100,21 +97,25 @@ static const char *non_ibex_serial(void)
 	return synthetic_serial;
 }
 
+static int valve_identity_init(void)
+{
+	if(IS_ENABLED(CONFIG_BOARD_STEAM_CONTROLLER_IBEX))
+	{
+		unit = read_uicr_serial(VALVE_UICR_UNIT_SERIAL_OFFSET, unit_serial);
+		board = read_uicr_serial(VALVE_UICR_BOARD_SERIAL_OFFSET, board_serial);
+	}
+	else
+	{
+		unit = non_ibex_serial();
+		board = unit;
+	}
+	return 0;
+}
+SYS_INIT(valve_identity_init, APPLICATION, 0);
+
 const char *valve_identity_serial(enum valve_identity_serial which)
 {
-	if(!IS_ENABLED(CONFIG_BOARD_STEAM_CONTROLLER_IBEX))
-	{
-		return non_ibex_serial();
-	}
-
-	switch(which)
-	{
-		case VALVE_IDENTITY_BOARD_SERIAL:
-			return read_uicr_serial(VALVE_UICR_BOARD_SERIAL_OFFSET, board_serial);
-		case VALVE_IDENTITY_UNIT_SERIAL:
-		default:
-			return read_uicr_serial(VALVE_UICR_UNIT_SERIAL_OFFSET, unit_serial);
-	}
+	return which == VALVE_IDENTITY_BOARD_SERIAL ? board : unit;
 }
 
 const char *valve_identity_board_id(void)
