@@ -72,7 +72,7 @@ enum mp2733_chg_stat
 #define BATTERY_HOLD_MV 4120
 #define BATTERY_CHARGE_MV 4160
 #define MP2733_VIN_SWEEP_START_MV 4600
-#define MP2733_VIN_SWEEP_STOP_MV 4300
+#define MP2733_VIN_SWEEP_LAST_MV 4400
 #define MP2733_VIN_SWEEP_STEP_MV 100
 #define MP2733_VIN_SWEEP_STEP_MS 10000
 #define MP2733_VIN_SWEEP_RETRY_MS 120000
@@ -669,19 +669,6 @@ static int mp2733_run_fg_policy(enum mp2733_chg_stat chg_stat, uint8_t vin_stat,
 			break;
 
 		case MP2733_FG_VBAT_SWEEP:
-			if(now >= fg_policy.deadline_ms)
-			{
-				if(chg_stat == MP2733_NOT_CHARGING)
-				{
-					err = mp2733_set_vin_min(fg_policy.next_vin_min_mv);
-					if(err)
-					{
-						return err;
-					}
-					fg_policy.next_vin_min_mv -= MP2733_VIN_SWEEP_STEP_MV;
-				}
-				fg_policy.deadline_ms = now + MP2733_VIN_SWEEP_STEP_MS;
-			}
 			if(mp2733_charging_active(chg_stat))
 			{
 				return mp2733_enter_fg_state(MP2733_FG_CHARGING);
@@ -690,7 +677,11 @@ static int mp2733_run_fg_policy(enum mp2733_chg_stat chg_stat, uint8_t vin_stat,
 			{
 				return mp2733_enter_fg_state(MP2733_FG_FULL);
 			}
-			if(fg_policy.next_vin_min_mv <= MP2733_VIN_SWEEP_STOP_MV)
+			if(now < fg_policy.deadline_ms || chg_stat != MP2733_NOT_CHARGING)
+			{
+				break;
+			}
+			if(fg_policy.next_vin_min_mv < MP2733_VIN_SWEEP_LAST_MV)
 			{
 				err = mp2733_enter_fg_state(MP2733_FG_SETTLING);
 				if(!err)
@@ -699,6 +690,13 @@ static int mp2733_run_fg_policy(enum mp2733_chg_stat chg_stat, uint8_t vin_stat,
 				}
 				return err;
 			}
+			err = mp2733_set_vin_min(fg_policy.next_vin_min_mv);
+			if(err)
+			{
+				return err;
+			}
+			fg_policy.next_vin_min_mv -= MP2733_VIN_SWEEP_STEP_MV;
+			fg_policy.deadline_ms = now + MP2733_VIN_SWEEP_STEP_MS;
 			break;
 
 		case MP2733_FG_CHARGING:
