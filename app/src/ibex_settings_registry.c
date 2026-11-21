@@ -5,6 +5,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
@@ -132,7 +133,7 @@ static const struct ibex_setting_entry setting_entries[IBEX_SETTING_COUNT] = {
 	[85] = OFW_SETTING_ENTRY(100, 0, 200, "imu_gyro_threshold", NULL),
 };
 
-static int16_t setting_values[IBEX_SETTING_COUNT];
+static atomic_t setting_values[IBEX_SETTING_COUNT];
 static ibex_setting_changed_cb_t callbacks[IBEX_SETTINGS_MAX_CALLBACKS];
 static ibex_setting_changed_cb_t set_callbacks[IBEX_SETTINGS_MAX_CALLBACKS];
 static uint8_t callback_count;
@@ -156,7 +157,7 @@ static int16_t setting_meta_value(uint8_t id, enum ibex_setting_kind kind)
 			return setting_entries[id].max_value;
 		case IBEX_SETTING_CURRENT:
 		default:
-			return setting_values[id];
+			return atomic_get(&setting_values[id]);
 	}
 }
 
@@ -217,9 +218,8 @@ static int haptics_settings_set(const char *name, size_t len, settings_read_cb r
 	value = (int16_t)sys_get_le16(encoded);
 	value = CLAMP(value, setting_entries[id].min_value, setting_entries[id].max_value);
 	k_mutex_lock(&registry_mutex, K_FOREVER);
-	if(setting_values[id] != value)
+	if(atomic_set(&setting_values[id], value) != value)
 	{
-		setting_values[id] = value;
 		notify_changed(id, value);
 	}
 	k_mutex_unlock(&registry_mutex);
@@ -249,10 +249,10 @@ void ibex_settings_registry_reset_defaults(void)
 	k_mutex_lock(&registry_mutex, K_FOREVER);
 	for(uint8_t i = 0; i < IBEX_SETTING_COUNT; ++i)
 	{
-		if(setting_values[i] != setting_entries[i].default_value)
+		if(atomic_set(&setting_values[i], setting_entries[i].default_value) !=
+		   setting_entries[i].default_value)
 		{
-			setting_values[i] = setting_entries[i].default_value;
-			notify_changed(i, setting_values[i]);
+			notify_changed(i, setting_entries[i].default_value);
 		}
 	}
 	k_mutex_unlock(&registry_mutex);
@@ -264,9 +264,7 @@ bool ibex_setting_get(uint8_t id, int16_t *value)
 	{
 		return false;
 	}
-	k_mutex_lock(&registry_mutex, K_FOREVER);
-	*value = setting_values[id];
-	k_mutex_unlock(&registry_mutex);
+	*value = atomic_get(&setting_values[id]);
 	return true;
 }
 
@@ -276,9 +274,7 @@ bool ibex_setting_get_meta(uint8_t id, enum ibex_setting_kind kind, int16_t *val
 	{
 		return false;
 	}
-	k_mutex_lock(&registry_mutex, K_FOREVER);
 	*value = setting_meta_value(id, kind);
-	k_mutex_unlock(&registry_mutex);
 	return true;
 }
 
@@ -334,9 +330,8 @@ int ibex_setting_set(uint8_t id, int16_t value)
 		clamped = CLAMP(value, setting_entries[id].min_value, setting_entries[id].max_value);
 	}
 	k_mutex_lock(&registry_mutex, K_FOREVER);
-	if(setting_values[id] != clamped)
+	if(atomic_set(&setting_values[id], clamped) != clamped)
 	{
-		setting_values[id] = clamped;
 		notify_changed(id, clamped);
 	}
 	notify_set(id, clamped);
@@ -355,7 +350,7 @@ int ibex_settings_register_callback(ibex_setting_changed_cb_t callback)
 	callbacks[callback_count++] = callback;
 	for(uint8_t i = 0; i < IBEX_SETTING_COUNT; ++i)
 	{
-		callback(i, setting_values[i]);
+		callback(i, atomic_get(&setting_values[i]));
 	}
 	k_mutex_unlock(&registry_mutex);
 	return 0;
@@ -372,7 +367,7 @@ int ibex_settings_register_set_callback(ibex_setting_changed_cb_t callback)
 	set_callbacks[set_callback_count++] = callback;
 	for(uint8_t i = 0; i < IBEX_SETTING_COUNT; ++i)
 	{
-		callback(i, setting_values[i]);
+		callback(i, atomic_get(&setting_values[i]));
 	}
 	k_mutex_unlock(&registry_mutex);
 	return 0;
