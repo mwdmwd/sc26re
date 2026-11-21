@@ -30,11 +30,6 @@ LOG_MODULE_REGISTER(transport_ble);
 
 #define VALVE_DEVICE_NAME_PREFIX "Steam Ctrl (BT) "
 #define VALVE_IDENTITY_COUNT 3
-#define VALVE_MOUSE_INPUT_ATTR 4
-#define VALVE_KEYBOARD_INPUT_ATTR 8
-#define VALVE_PRIMARY_INPUT_ATTR 12
-#define VALVE_BATTERY_INPUT_ATTR 16
-#define VALVE_BLE_STATE_INPUT_ATTR 24
 #define BLE_LIZARD_INPUT_QUEUE_DEPTH 16
 #define BLE_LIZARD_INPUT_MAX_SIZE 8
 #define BLE_DISCONNECT_RETRY_DELAY_MS 100
@@ -82,6 +77,7 @@ struct valve_report
 	uint8_t type;
 	uint8_t size;
 	uint8_t data[VALVE_FEATURE_REPORT_SIZE];
+	const struct bt_gatt_attr *value_attr;
 };
 
 struct ble_lizard_input_entry
@@ -107,6 +103,7 @@ static uint8_t control_point;
 static uint8_t input_sequence;
 static bool ble_started;
 static bool ble_settings_loaded;
+static bool ble_reports_initialized;
 static bool ble_pairing_mode_initialized;
 static bool ble_restart_after_recycle;
 static bool ble_advertising_suspended;
@@ -118,11 +115,11 @@ static bool ble_disconnect_pending;
 static atomic_t ble_pairing_allowed;
 static uint32_t input_no_subscription_logs;
 static uint32_t input_notify_error_logs;
-static uint32_t input_42_reports_sent;
-static uint32_t input_45_reports_sent;
+static struct k_spinlock report_lock;
 K_MSGQ_DEFINE(lizard_input_queue, sizeof(struct ble_lizard_input_entry),
               BLE_LIZARD_INPUT_QUEUE_DEPTH, 1);
-static atomic_t lizard_input_queue_draining;
+static bool lizard_input_queue_draining;
+static unsigned int lizard_queue_generation;
 /* Lock lifecycle before state when both are needed. active_conn owns one reference. */
 static K_MUTEX_DEFINE(ble_state_mutex);
 static K_MUTEX_DEFINE(ble_lifecycle_mutex);
@@ -220,7 +217,10 @@ static ssize_t read_report(struct bt_conn *conn, const struct bt_gatt_attr *attr
 		return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
 	}
 
-	return bt_gatt_attr_read(conn, attr, buf, len, offset, report->data, report->size);
+	k_spinlock_key_t key = k_spin_lock(&report_lock);
+	ssize_t n = bt_gatt_attr_read(conn, attr, buf, len, offset, report->data, report->size);
+	k_spin_unlock(&report_lock, key);
+	return n;
 }
 
 static ssize_t read_report_ref(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
@@ -229,9 +229,16 @@ static ssize_t read_report_ref(struct bt_conn *conn, const struct bt_gatt_attr *
 	return bt_gatt_attr_read(conn, attr, buf, len, offset, attr->user_data, 2);
 }
 
-static void handle_output_report(const struct valve_report *report)
+static void cache_report(struct valve_report *report, const uint8_t *data)
 {
-	int err = haptics_handle_output_report(report->id, report->data, report->size);
+	k_spinlock_key_t key = k_spin_lock(&report_lock);
+	memcpy(report->data, data, report->size);
+	k_spin_unlock(&report_lock, key);
+}
+
+static void handle_output_report(const struct valve_report *report, const uint8_t *data)
+{
+	int err = haptics_handle_output_report(report->id, data, report->size);
 
 	if(err && err != -ENOTSUP && err != -ENODEV && err != -EBUSY)
 	{
@@ -269,16 +276,17 @@ static ssize_t write_report(struct bt_conn *conn, const struct bt_gatt_attr *att
 	if(feature)
 	{
 		const uint8_t *request = buf;
+		uint8_t response[VALVE_FEATURE_REPORT_SIZE] = { 0 };
 
 		LOG_DBG("direct feature request: opcode 0x%02x, length %u", request[0], len);
 		LOG_HEXDUMP_DBG(request, MIN(len, 40), "feature request");
-		valve_feature_respond(VALVE_FEATURE_LINK_BLE, buf, len, feature_01.data,
-		                      sizeof(feature_01.data));
+		(void)valve_feature_respond(VALVE_FEATURE_LINK_BLE, buf, len, response, sizeof(response));
+		cache_report(report, response);
 		return len;
 	}
 
-	memcpy(report->data, buf, len);
-	handle_output_report(report);
+	cache_report(report, buf);
+	handle_output_report(report, buf);
 	return len;
 }
 
@@ -328,9 +336,8 @@ static uint32_t ble_report_subscription(const struct valve_report *report)
 	return 0;
 }
 
-static void input_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value)
+static void input_ccc_changed(struct valve_report *report, uint16_t value)
 {
-	struct valve_report *report = attr[-1].user_data;
 	uint32_t subscription = ble_report_subscription(report);
 	bool enabled = value == BT_GATT_CCC_NOTIFY;
 
@@ -354,12 +361,22 @@ static void input_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value)
 	LOG_INF("BLE report 0x%02x notifications %s", report->id, enabled ? "enabled" : "disabled");
 }
 
+#define INPUT_CCC_CALLBACK(report) \
+	static void report##_ccc(const struct bt_gatt_attr *attr, uint16_t value) \
+	{ ARG_UNUSED(attr); input_ccc_changed(&report, value); }
+INPUT_CCC_CALLBACK(input_40)
+INPUT_CCC_CALLBACK(input_41)
+INPUT_CCC_CALLBACK(input_42)
+INPUT_CCC_CALLBACK(input_43)
+INPUT_CCC_CALLBACK(input_44)
+INPUT_CCC_CALLBACK(input_45)
+
 #define VALVE_INPUT(report) \
 	BT_GATT_CHARACTERISTIC(BT_UUID_HIDS_REPORT, \
 			       BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY, \
 			       BT_GATT_PERM_READ_ENCRYPT, read_report, NULL, \
 			       &report), \
-	BT_GATT_CCC(input_ccc_changed, \
+	BT_GATT_CCC(report##_ccc, \
 		    BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT), \
 	BT_GATT_DESCRIPTOR(BT_UUID_HIDS_REPORT_REF, BT_GATT_PERM_READ, \
 			   read_report_ref, NULL, &report)
@@ -421,17 +438,14 @@ BT_GATT_SERVICE_DEFINE(hog_service,
 			       &control_point));
 // clang-format on
 
-static struct valve_report *ble_lizard_report(uint8_t report_id, uint8_t *attr_index,
-                                              uint32_t *subscription)
+static struct valve_report *ble_lizard_report(uint8_t report_id, uint32_t *subscription)
 {
 	switch(report_id)
 	{
 		case 0x40:
-			*attr_index = VALVE_MOUSE_INPUT_ATTR;
 			*subscription = BLE_SUBSCRIPTION_MOUSE;
 			return &input_40;
 		case 0x41:
-			*attr_index = VALVE_KEYBOARD_INPUT_ATTR;
 			*subscription = BLE_SUBSCRIPTION_KEYBOARD;
 			return &input_41;
 		default:
@@ -441,64 +455,53 @@ static struct valve_report *ble_lizard_report(uint8_t report_id, uint8_t *attr_i
 
 static void ble_lizard_input_queue_reset(void)
 {
-	struct ble_lizard_input_entry entry;
-
-	while(k_msgq_get(&lizard_input_queue, &entry, K_NO_WAIT) == 0)
-	{
-	}
+	k_mutex_lock(&ble_state_mutex, K_FOREVER);
+	++lizard_queue_generation;
+	k_msgq_purge(&lizard_input_queue);
+	k_mutex_unlock(&ble_state_mutex);
 }
 
-static int ble_lizard_input_queue_drain(struct bt_conn *conn, uint32_t subscriptions)
+static int ble_lizard_input_queue_drain(struct bt_conn *conn)
 {
 	int result = 0;
-
-	if(!atomic_cas(&lizard_input_queue_draining, 0, 1))
+	k_mutex_lock(&ble_state_mutex, K_FOREVER);
+	if(lizard_input_queue_draining)
 	{
+		k_mutex_unlock(&ble_state_mutex);
 		return 0;
 	}
-
-	for(;;)
+	lizard_input_queue_draining = true;
+	struct ble_lizard_input_entry entry;
+	while(active_conn == conn &&
+	      ble_started &&
+	      !ble_disconnect_pending &&
+	      k_msgq_peek(&lizard_input_queue, &entry) == 0)
 	{
-		struct ble_lizard_input_entry entry;
-		struct valve_report *report;
 		uint32_t subscription = 0;
-		uint8_t attr_index = 0;
-		int err;
-
-		if(k_msgq_peek(&lizard_input_queue, &entry) != 0)
+		struct valve_report *report = ble_lizard_report(entry.id, &subscription);
+		unsigned int generation = lizard_queue_generation;
+		bool subscribed = (ble_subscriptions & subscription) != 0;
+		k_mutex_unlock(&ble_state_mutex);
+		result = -ENOTCONN;
+		if(subscribed && report)
 		{
-			break;
+			cache_report(report, entry.data);
+			result = bt_gatt_notify(conn, report->value_attr, entry.data, entry.len);
 		}
-
-		report = ble_lizard_report(entry.id, &attr_index, &subscription);
-		if(report == NULL || entry.len != report->size || (subscriptions & subscription) == 0U)
+		k_mutex_lock(&ble_state_mutex, K_FOREVER);
+		if(generation != lizard_queue_generation)
 		{
-			err = -ENOTCONN;
+			continue;
 		}
-		else
-		{
-			memcpy(report->data, entry.data, entry.len);
-			err = bt_gatt_notify(conn, &hog_service.attrs[attr_index], report->data, report->size);
-		}
-
-		if(err == -ENOMEM)
+		if(result == -ENOMEM || result == -EAGAIN)
 		{
 			result = -EAGAIN;
 			break;
 		}
-
 		(void)k_msgq_get(&lizard_input_queue, &entry, K_NO_WAIT);
-		if(err)
-		{
-			result = err;
-		}
-		else
-		{
-			result = 0;
-		}
 	}
-
-	atomic_clear(&lizard_input_queue_draining);
+	lizard_input_queue_draining = false;
+	k_mutex_unlock(&ble_state_mutex);
 	return result;
 }
 
@@ -1111,7 +1114,20 @@ int transport_ble_init(void)
 	}
 	k_mutex_unlock(&ble_state_mutex);
 
-	valve_hid_report_map_copy_ble(valve_ble_hid_report_map, sizeof(valve_ble_hid_report_map));
+	if(!ble_reports_initialized)
+	{
+		for(size_t i = 0; i < hog_service.attr_count; ++i)
+		{
+			const struct bt_gatt_attr *attr = &hog_service.attrs[i];
+			if(bt_uuid_cmp(attr->uuid, BT_UUID_HIDS_REPORT) == 0)
+			{
+				struct valve_report *report = attr->user_data;
+				report->value_attr = attr;
+			}
+		}
+		valve_hid_report_map_copy_ble(valve_ble_hid_report_map, sizeof(valve_ble_hid_report_map));
+		ble_reports_initialized = true;
+	}
 
 	err = bt_enable(NULL);
 	if(err && err != -EALREADY)
@@ -1291,12 +1307,6 @@ void transport_ble_deactivate(void)
 	k_mutex_unlock(&ble_lifecycle_mutex);
 }
 
-static void fill_state_report(struct valve_report *state, const struct controller_report *report)
-{
-	triton_state_report_pack_body(state->data, state->size, input_sequence++, report,
-	                              triton_state_report_timestamp_us());
-}
-
 int transport_ble_send(const struct controller_report *report)
 {
 	struct ble_connection_snapshot snapshot = ble_connection_snapshot_take();
@@ -1307,7 +1317,7 @@ int transport_ble_send(const struct controller_report *report)
 		return -ENOTCONN;
 	}
 
-	(void)ble_lizard_input_queue_drain(snapshot.conn, snapshot.subscriptions);
+	(void)ble_lizard_input_queue_drain(snapshot.conn);
 
 	if((snapshot.subscriptions & (BLE_SUBSCRIPTION_PRIMARY | BLE_SUBSCRIPTION_STATE)) == 0U)
 	{
@@ -1320,57 +1330,17 @@ int transport_ble_send(const struct controller_report *report)
 		return -ENOTCONN;
 	}
 
-	/*
-	 * Compact BLE controller-state layout:
-	 *   byte 0: sequence
-	 *   bytes 1-4: little-endian button bitmap
-	 *   bytes 5-16: little-endian trigger and stick axes
-	 *   bytes 17-28: little-endian touchpad axes and pressures
-	 *   bytes 29-32: little-endian IMU timestamp in microseconds
-	 *   bytes 33-38: little-endian signed accelerometer XYZ, 61 ug/LSB
-	 *   bytes 39-44: little-endian signed gyro XYZ, 16.384 units/degree/s
-	 *   report 0x42 only: bytes 45-52 quaternion WXYZ, Q15
-	 */
-	if((snapshot.subscriptions & BLE_SUBSCRIPTION_STATE) != 0U)
-	{
-		fill_state_report(&input_45, report);
-		err = bt_gatt_notify(snapshot.conn, &hog_service.attrs[VALVE_BLE_STATE_INPUT_ATTR],
-		                     input_45.data, input_45.size);
-		if(!err)
-		{
-			input_45_reports_sent++;
-			if(input_45_reports_sent <= 8 || (input_45_reports_sent % 512U) == 0U)
-			{
-				LOG_DBG("BLE report 0x45 sent #%u buttons=0x%08x seq=%u", input_45_reports_sent,
-				        report->buttons, input_45.data[TRITON_STATE_SEQUENCE]);
-			}
-		}
-		if(err && input_notify_error_logs < 8)
-		{
-			input_notify_error_logs++;
-			LOG_WRN("BLE report 0x45 notify failed: %d", err);
-		}
-		bt_conn_unref(snapshot.conn);
-		return err == -ENOMEM ? -EAGAIN : err;
-	}
-
-	fill_state_report(&input_42, report);
-	err = bt_gatt_notify(snapshot.conn, &hog_service.attrs[VALVE_PRIMARY_INPUT_ATTR], input_42.data,
-	                     input_42.size);
-
-	if(!err)
-	{
-		input_42_reports_sent++;
-		if(input_42_reports_sent <= 8 || (input_42_reports_sent % 512U) == 0U)
-		{
-			LOG_DBG("BLE report 0x42 sent #%u buttons=0x%08x seq=%u", input_42_reports_sent,
-			        report->buttons, input_42.data[TRITON_STATE_SEQUENCE]);
-		}
-	}
+	bool compact = (snapshot.subscriptions & BLE_SUBSCRIPTION_STATE) != 0U;
+	struct valve_report *state = compact ? &input_45 : &input_42;
+	uint8_t body[53];
+	triton_state_report_pack_body(body, state->size, input_sequence++, report,
+	                              triton_state_report_timestamp_us());
+	cache_report(state, body);
+	err = bt_gatt_notify(snapshot.conn, state->value_attr, body, state->size);
 	if(err && input_notify_error_logs < 8)
 	{
 		input_notify_error_logs++;
-		LOG_WRN("BLE report 0x42 notify failed: %d", err);
+		LOG_WRN("BLE report 0x%02x notify failed: %d", state->id, err);
 	}
 	bt_conn_unref(snapshot.conn);
 	return err == -ENOMEM ? -EAGAIN : err;
@@ -1385,10 +1355,9 @@ int transport_ble_send_input_report(uint8_t report_id, const uint8_t *data, size
 	struct ble_connection_snapshot snapshot;
 	struct valve_report *report;
 	uint32_t subscription = 0;
-	uint8_t attr_index = 0;
 	int err;
 
-	report = ble_lizard_report(report_id, &attr_index, &subscription);
+	report = ble_lizard_report(report_id, &subscription);
 	if(report == NULL || data == NULL || len != report->size || len > BLE_LIZARD_INPUT_MAX_SIZE)
 	{
 		return -EINVAL;
@@ -1405,14 +1374,21 @@ int transport_ble_send_input_report(uint8_t report_id, const uint8_t *data, size
 	}
 	memcpy(entry.data, data, len);
 
-	err = k_msgq_put(&lizard_input_queue, &entry, K_NO_WAIT);
+	k_mutex_lock(&ble_state_mutex, K_FOREVER);
+	err = active_conn == snapshot.conn &&
+	              ble_started &&
+	              !ble_disconnect_pending &&
+	              (ble_subscriptions & subscription)
+	          ? k_msgq_put(&lizard_input_queue, &entry, K_NO_WAIT)
+	          : -ENOTCONN;
+	k_mutex_unlock(&ble_state_mutex);
 	if(err)
 	{
 		bt_conn_unref(snapshot.conn);
 		return err == -ENOMSG ? -ENOMEM : err;
 	}
 
-	err = ble_lizard_input_queue_drain(snapshot.conn, snapshot.subscriptions);
+	err = ble_lizard_input_queue_drain(snapshot.conn);
 	bt_conn_unref(snapshot.conn);
 	return err == -EAGAIN ? 0 : err;
 }
@@ -1440,18 +1416,17 @@ int transport_ble_send_battery_status(const struct controller_battery_report *re
 		return -ENOTCONN;
 	}
 
-	memset(input_43.data, 0, input_43.size);
-	input_43.data[0] = report->charge_state;
-	input_43.data[1] = report->level_percent;
-	sys_put_le16(report->battery_mv, &input_43.data[2]);
-	sys_put_le16(report->system_mv, &input_43.data[4]);
-	sys_put_le16(report->input_mv, &input_43.data[6]);
-	sys_put_le16(report->current_ma, &input_43.data[8]);
-	sys_put_le16(report->input_current_ma, &input_43.data[10]);
-	sys_put_le16(report->temperature_mc, &input_43.data[12]);
-
-	err = bt_gatt_notify(snapshot.conn, &hog_service.attrs[VALVE_BATTERY_INPUT_ATTR], input_43.data,
-	                     input_43.size);
+	uint8_t body[14];
+	body[0] = report->charge_state;
+	body[1] = report->level_percent;
+	sys_put_le16(report->battery_mv, &body[2]);
+	sys_put_le16(report->system_mv, &body[4]);
+	sys_put_le16(report->input_mv, &body[6]);
+	sys_put_le16(report->current_ma, &body[8]);
+	sys_put_le16(report->input_current_ma, &body[10]);
+	sys_put_le16(report->temperature_mc, &body[12]);
+	cache_report(&input_43, body);
+	err = bt_gatt_notify(snapshot.conn, input_43.value_attr, body, sizeof(body));
 	bt_conn_unref(snapshot.conn);
-	return err;
+	return err == -ENOMEM ? -EAGAIN : err;
 }
