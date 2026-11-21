@@ -36,7 +36,6 @@ LOG_MODULE_REGISTER(olympus);
 #define OLYMPUS_TOUCH_THRESHOLD 1200
 #define OLYMPUS_RELEASE_THRESHOLD 1000
 #define OLYMPUS_NOISE_THRESHOLD 250
-#define OLYMPUS_THRESHOLD_SCALE_DIVISOR 5
 #define OLYMPUS_CLICK_THRESHOLD 500
 #define OLYMPUS_CLICK_RELEASE_THRESHOLD 400
 #define OLYMPUS_PRESSURE_MAX INT16_MAX
@@ -143,14 +142,6 @@ static int16_t registry_setting_or_default(uint8_t id, int16_t fallback)
 	int16_t value;
 
 	return ibex_setting_get(id, &value) ? value : fallback;
-}
-
-static int32_t scaled_setting_or_default(uint8_t id, int16_t fallback)
-{
-	int32_t scaled = MAX((int32_t)registry_setting_or_default(id, fallback), 0) /
-	                 OLYMPUS_THRESHOLD_SCALE_DIVISOR;
-
-	return MAX(scaled, fallback);
 }
 
 static bool pad_pressure_calibration(bool right, float *low, float *high, float *scale)
@@ -637,7 +628,6 @@ static void decode_pad(struct olympus_pad_state *state, const int16_t *x_samples
 	int32_t touch_pressure;
 	int32_t click_value;
 	int32_t grip_value;
-	int32_t noise_threshold;
 	int32_t touch_threshold;
 	int32_t release_threshold;
 	int32_t grip_touch;
@@ -649,12 +639,10 @@ static void decode_pad(struct olympus_pad_state *state, const int16_t *x_samples
 	float normalized_y;
 	bool pressure_click_enabled;
 
-	noise_threshold =
-	    scaled_setting_or_default(IBEX_SETTING_TRACKPAD_NOISE_THRESHOLD, OLYMPUS_NOISE_THRESHOLD);
-	touch_threshold =
-	    scaled_setting_or_default(IBEX_SETTING_OLYMPUS_TOUCH_THRESHOLD_ON, OLYMPUS_TOUCH_THRESHOLD);
-	release_threshold = scaled_setting_or_default(IBEX_SETTING_OLYMPUS_TOUCH_THRESHOLD_OFF,
-	                                              OLYMPUS_RELEASE_THRESHOLD);
+	touch_threshold = registry_setting_or_default(IBEX_SETTING_OLYMPUS_TOUCH_THRESHOLD_ON,
+	                                              OLYMPUS_TOUCH_THRESHOLD);
+	release_threshold = registry_setting_or_default(IBEX_SETTING_OLYMPUS_TOUCH_THRESHOLD_OFF,
+	                                                OLYMPUS_RELEASE_THRESHOLD);
 	grip_touch = grip_touch_threshold();
 	grip_release = grip_release_threshold(grip_touch);
 	filtered_pressure =
@@ -807,7 +795,6 @@ static void decode_pad(struct olympus_pad_state *state, const int16_t *x_samples
 		.peak_x = peak_x,
 		.peak_y = peak_y,
 		.peak = touch_pressure,
-		.noise_threshold = noise_threshold,
 		.touch_threshold = touch_threshold,
 		.release_threshold = release_threshold,
 		.grip_touch_threshold = grip_touch,
@@ -985,6 +972,10 @@ static int olympus_read_frame(void)
 		return err;
 	}
 
+	if(frame[2] != header[2] || sys_get_le16(&frame[3]) != payload_size)
+	{
+		return -EBADMSG;
+	}
 	if(payload_size == OLYMPUS_SENSOR_PAYLOAD_SIZE)
 	{
 		olympus_process_sensor_payload(&frame[5]);
@@ -1401,6 +1392,10 @@ void olympus_get_debug_snapshot(struct olympus_debug_snapshot *snapshot)
 	k_mutex_lock(&olympus_report_mutex, K_FOREVER);
 	*snapshot = olympus_debug;
 	k_mutex_unlock(&olympus_report_mutex);
+	int16_t noise =
+	    registry_setting_or_default(IBEX_SETTING_TRACKPAD_NOISE_THRESHOLD, OLYMPUS_NOISE_THRESHOLD);
+	snapshot->left.noise_threshold = noise;
+	snapshot->right.noise_threshold = noise;
 	enum olympus_mode mode = atomic_get(&olympus_mode);
 	snapshot->ready = mode == OLYMPUS_MEASURING;
 	snapshot->loader_active = mode == OLYMPUS_IN_LOADER;
