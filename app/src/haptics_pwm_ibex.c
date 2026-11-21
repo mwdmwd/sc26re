@@ -34,7 +34,6 @@ LOG_MODULE_DECLARE(haptics);
 #define IBEX_HAPTICS_PRIMARY_START_SILENCE_SAMPLES 16U
 #define IBEX_HAPTICS_PRIMARY_BUFFER_COUNT 2U
 #define IBEX_HAPTICS_PWM_INSTANCE_ID 0
-#define IBEX_HAPTICS_PWM_CLOCK_HZ 16000000U
 #define IBEX_HAPTICS_TOP_VALUE 256U
 #define IBEX_HAPTICS_PWM_SAMPLE_REPEATS 15U
 
@@ -125,48 +124,72 @@ enum ibex_haptics_effect_slot
 	IBEX_HAPTICS_SLOT_SCREAM,
 };
 
+struct pcm_decode_config
+{
+	uint8_t format;
+	uint8_t sample_bytes;
+	uint32_t interp_count;
+	uint32_t start_threshold_bytes;
+	bool configured;
+};
+static struct pcm_decode_config pcm_config[IBEX_HAPTICS_CHANNEL_COUNT];
+
 struct ibex_haptics_channel_state
 {
 	enum ibex_haptics_effect_kind kind;
 	float gain;
 	uint32_t sample_index;
 	uint32_t total_samples;
-	bool invert;
-	const void *waveform;
-	uint32_t waveform_len;
-	uint32_t waveform_rate_hz;
-	uint32_t waveform_output_rate_hz;
-	uint32_t waveform_source_index;
-	uint32_t waveform_phase;
-	uint8_t waveform_format;
 	float phase;
 	float phase_step;
-	float lfo_phase;
-	float lfo_phase_step;
-	float lfo_depth;
-	uint32_t period_samples;
-	uint32_t high_samples;
-	uint32_t repeat_count;
-	uint32_t random_period_samples;
-	uint32_t random_period_index;
-	uint16_t carrier_cycles;
-	float random_gain;
-	float log_ratio;
-	float phase_scale;
-	uint32_t attack_samples;
-	uint32_t release_start_sample;
-	uint16_t pcm_head;
-	uint16_t pcm_tail;
-	uint16_t pcm_count;
-	uint8_t pcm_format;
-	uint8_t pcm_sample_bytes;
-	uint8_t pcm_rate_divisor;
-	uint32_t pcm_interp_count;
-	uint32_t pcm_interp_index;
-	uint32_t pcm_start_threshold_bytes;
-	float pcm_current_sample;
-	float pcm_next_sample;
-	bool pcm_configured;
+	union
+	{
+		struct
+		{
+			const void *waveform;
+			uint32_t waveform_len;
+			uint32_t waveform_rate_hz;
+			uint32_t waveform_output_rate_hz;
+			uint32_t waveform_source_index;
+			uint32_t waveform_phase;
+			uint8_t waveform_format;
+		};
+		struct
+		{
+			float lfo_phase;
+			float lfo_phase_step;
+			float lfo_depth;
+		};
+		struct
+		{
+			uint32_t period_samples;
+			uint32_t high_samples;
+		};
+		struct
+		{
+			uint32_t random_period_samples;
+			uint32_t random_period_index;
+			uint16_t carrier_cycles;
+			float random_gain;
+		};
+		struct
+		{
+			bool invert;
+			float log_ratio;
+			float phase_scale;
+			uint32_t attack_samples;
+			uint32_t release_start_sample;
+		};
+		struct
+		{
+			uint16_t pcm_head;
+			uint16_t pcm_tail;
+			uint16_t pcm_count;
+			uint32_t pcm_interp_index;
+			float pcm_current_sample;
+			float pcm_next_sample;
+		};
+	};
 };
 
 static const struct gpio_dt_spec haptics_enable = GPIO_DT_SPEC_GET(IBEX_HAPTICS_NODE, enable_gpios);
@@ -186,8 +209,8 @@ static struct k_thread haptics_primary_thread;
 static struct k_thread haptics_secondary_thread;
 static K_THREAD_STACK_DEFINE(haptics_primary_stack, IBEX_HAPTICS_THREAD_STACK_SIZE);
 static K_THREAD_STACK_DEFINE(haptics_secondary_stack, IBEX_HAPTICS_THREAD_STACK_SIZE);
-K_MEM_SLAB_DEFINE(haptics_i2s_slab, IBEX_HAPTICS_SECONDARY_BLOCK_BYTES,
-                  IBEX_HAPTICS_I2S_BLOCK_COUNT, 4);
+K_MEM_SLAB_DEFINE_STATIC(haptics_i2s_slab, IBEX_HAPTICS_SECONDARY_BLOCK_BYTES,
+                         IBEX_HAPTICS_I2S_BLOCK_COUNT, 4);
 
 static nrf_pwm_values_grouped_t haptics_sequences[IBEX_HAPTICS_PRIMARY_BUFFER_COUNT]
                                                  [IBEX_HAPTICS_PRIMARY_BLOCK_SAMPLES];
@@ -356,23 +379,21 @@ static uint8_t pcm_sample_bytes_for_format(uint8_t format)
 	return format <= 3U ? 2U : 1U;
 }
 
-static void pcm_apply_decode_format(struct ibex_haptics_channel_state *state,
-                                    uint32_t sample_rate_hz, uint8_t format)
+static void pcm_apply_decode_format(struct pcm_decode_config *config, uint32_t sample_rate_hz,
+                                    uint8_t format)
 {
 	uint32_t source_rate_hz = pcm_source_rate_hz(format);
 
-	state->pcm_format = format;
-	state->pcm_sample_bytes = pcm_sample_bytes_for_format(format);
-	state->pcm_rate_divisor = pcm_rate_divisor(format);
-	state->pcm_interp_count = sample_rate_hz / source_rate_hz;
+	config->format = format;
+	config->sample_bytes = pcm_sample_bytes_for_format(format);
+	config->interp_count = sample_rate_hz / source_rate_hz;
 }
 
-static void pcm_init_decode_default(struct ibex_haptics_channel_state *state,
-                                    uint32_t sample_rate_hz)
+static void pcm_init_decode_default(struct pcm_decode_config *config, uint32_t sample_rate_hz)
 {
-	if(state->pcm_sample_bytes == 0U)
+	if(config->sample_bytes == 0U)
 	{
-		pcm_apply_decode_format(state, sample_rate_hz, 0);
+		pcm_apply_decode_format(config, sample_rate_hz, 0);
 	}
 }
 
@@ -389,21 +410,7 @@ static uint32_t haptics_prng_next15(void)
 
 static void channel_stop(struct ibex_haptics_channel_state *state)
 {
-	uint8_t pcm_format = state->pcm_format;
-	uint8_t pcm_sample_bytes = state->pcm_sample_bytes;
-	uint8_t pcm_rate_divisor = state->pcm_rate_divisor;
-	uint32_t pcm_interp_count = state->pcm_interp_count;
-	uint32_t pcm_start_threshold_bytes = state->pcm_start_threshold_bytes;
-	bool pcm_configured = state->pcm_configured;
-
-	memset(state, 0, sizeof(*state));
-	state->kind = IBEX_HAPTICS_EFFECT_IDLE;
-	state->pcm_format = pcm_format;
-	state->pcm_sample_bytes = pcm_sample_bytes;
-	state->pcm_rate_divisor = pcm_rate_divisor;
-	state->pcm_interp_count = pcm_interp_count;
-	state->pcm_start_threshold_bytes = pcm_start_threshold_bytes;
-	state->pcm_configured = pcm_configured;
+	*state = (struct ibex_haptics_channel_state){ .kind = IBEX_HAPTICS_EFFECT_IDLE };
 }
 
 static void channel_deactivate_pcm_preserve_buffer(struct ibex_haptics_channel_state *state)
@@ -465,15 +472,16 @@ static void pcm_ring_push(struct ibex_haptics_channel_state *state, uint8_t *buf
 }
 
 static bool pcm_ring_read_source_sample(struct ibex_haptics_channel_state *state,
+                                        const struct pcm_decode_config *config,
                                         const uint8_t *buffer, bool consume, float *sample)
 {
 	uint8_t bytes[2] = { 0, 0 };
 
-	if(state->pcm_sample_bytes == 0U || state->pcm_count < state->pcm_sample_bytes)
+	if(config->sample_bytes == 0U || state->pcm_count < config->sample_bytes)
 	{
 		return false;
 	}
-	for(uint8_t i = 0; i < state->pcm_sample_bytes; ++i)
+	for(uint8_t i = 0; i < config->sample_bytes; ++i)
 	{
 		uint16_t index = (state->pcm_tail + i) % IBEX_HAPTICS_PCM_RING_BYTES;
 
@@ -481,16 +489,16 @@ static bool pcm_ring_read_source_sample(struct ibex_haptics_channel_state *state
 	}
 	if(consume)
 	{
-		state->pcm_tail = (state->pcm_tail + state->pcm_sample_bytes) % IBEX_HAPTICS_PCM_RING_BYTES;
-		state->pcm_count -= state->pcm_sample_bytes;
+		state->pcm_tail = (state->pcm_tail + config->sample_bytes) % IBEX_HAPTICS_PCM_RING_BYTES;
+		state->pcm_count -= config->sample_bytes;
 	}
-	if(state->pcm_sample_bytes == 2U)
+	if(config->sample_bytes == 2U)
 	{
 		int16_t value = (int16_t)((uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8));
 
 		*sample = (float)value / 32767.0f;
 	}
-	else if(state->pcm_format >= 8U && state->pcm_format <= 11U)
+	else if(config->format >= 8U && config->format <= 11U)
 	{
 		*sample = (float)haptics_sample8_lookup[bytes[0]] / 32767.0f;
 	}
@@ -503,15 +511,13 @@ static bool pcm_ring_read_source_sample(struct ibex_haptics_channel_state *state
 
 static void channel_start_waveform(struct ibex_haptics_channel_state *state, const void *waveform,
                                    uint32_t waveform_len, uint8_t waveform_format,
-                                   uint32_t waveform_rate_hz, int8_t gain_db,
-                                   uint32_t sample_rate_hz)
+                                   uint32_t waveform_rate_hz, uint32_t sample_rate_hz)
 {
 	uint64_t total_samples;
 
 	channel_stop(state);
 	state->kind = IBEX_HAPTICS_EFFECT_WAVEFORM;
-	/* OFW stores this lookup result but its fixed/table waveform step never uses it. */
-	ARG_UNUSED(gain_db);
+	/* Fixed waveforms play at unit gain. */
 	state->gain = 1.0f;
 	state->waveform = waveform;
 	state->waveform_len = waveform_len;
@@ -562,7 +568,6 @@ static void channel_start_pulse(struct ibex_haptics_channel_state *state, uint32
 		return;
 	}
 	state->high_samples = MIN(state->high_samples, state->period_samples);
-	state->repeat_count = repeat_count;
 	state->total_samples = state->period_samples * repeat_count;
 	state->gain = 1.0f;
 	state->kind = IBEX_HAPTICS_EFFECT_PULSE;
@@ -632,6 +637,7 @@ static void channel_configure_pcm(struct ibex_haptics_channel_state *state, size
                                   uint8_t format)
 {
 	uint32_t sample_rate_hz = channel_sample_rate_hz(index);
+	struct pcm_decode_config *config = &pcm_config[index];
 	uint8_t threshold_sample_bytes = pcm_sample_bytes_for_format(format);
 	uint8_t threshold_rate_divisor = pcm_config_rate_divisor(format);
 	uint32_t start_threshold;
@@ -642,25 +648,26 @@ static void channel_configure_pcm(struct ibex_haptics_channel_state *state, size
 	}
 
 	channel_stop(state);
-	pcm_init_decode_default(state, sample_rate_hz);
+	pcm_init_decode_default(config, sample_rate_hz);
 	if(pcm_format_supported(format))
 	{
-		pcm_apply_decode_format(state, sample_rate_hz, format);
+		pcm_apply_decode_format(config, sample_rate_hz, format);
 	}
 	else
 	{
-		state->pcm_format = format;
+		config->format = format;
 	}
 
 	start_threshold =
 	    (2U * channel_block_frames(index) * threshold_sample_bytes) / threshold_rate_divisor;
-	state->pcm_start_threshold_bytes = start_threshold;
-	state->pcm_configured = true;
+	config->start_threshold_bytes = start_threshold;
+	config->configured = true;
 }
 
 static void channel_start_pcm(struct ibex_haptics_channel_state *state, size_t index,
                               const uint8_t *samples, uint8_t sample_count)
 {
+	struct pcm_decode_config *config = &pcm_config[index];
 	bool start;
 
 	if(state->kind != IBEX_HAPTICS_EFFECT_PCM && state->kind != IBEX_HAPTICS_EFFECT_IDLE)
@@ -668,10 +675,10 @@ static void channel_start_pcm(struct ibex_haptics_channel_state *state, size_t i
 		channel_stop(state);
 	}
 
-	pcm_init_decode_default(state, channel_sample_rate_hz(index));
-	start = state->pcm_configured &&
+	pcm_init_decode_default(config, channel_sample_rate_hz(index));
+	start = config->configured &&
 	        state->kind != IBEX_HAPTICS_EFFECT_PCM &&
-	        state->pcm_count > state->pcm_start_threshold_bytes;
+	        state->pcm_count > config->start_threshold_bytes;
 	for(uint8_t i = 0; i < sample_count; ++i)
 	{
 		pcm_ring_push(state, haptics_pcm_buffers[index], samples[i]);
@@ -748,6 +755,10 @@ static float render_sine_sample(struct ibex_haptics_channel_state *state)
 
 	sample = sinf(state->phase) * state->gain;
 	state->phase += state->phase_step;
+	if(state->phase >= IBEX_HAPTICS_TWO_PI)
+	{
+		state->phase = fmodf(state->phase, IBEX_HAPTICS_TWO_PI);
+	}
 
 	if(state->lfo_depth != 0.0f && state->lfo_phase_step != 0.0f)
 	{
@@ -873,13 +884,14 @@ static float render_random_lfo_sample(struct ibex_haptics_channel_state *state)
 	return sample;
 }
 
-static float render_pcm_sample(struct ibex_haptics_channel_state *state, const uint8_t *buffer)
+static float render_pcm_sample(struct ibex_haptics_channel_state *state,
+                               const struct pcm_decode_config *config, const uint8_t *buffer)
 {
 	float sample;
 
-	if(state->pcm_interp_count <= 1U)
+	if(config->interp_count <= 1U)
 	{
-		if(!pcm_ring_read_source_sample(state, buffer, true, &sample))
+		if(!pcm_ring_read_source_sample(state, config, buffer, true, &sample))
 		{
 			pcm_ring_clear(state);
 			channel_stop(state);
@@ -890,13 +902,13 @@ static float render_pcm_sample(struct ibex_haptics_channel_state *state, const u
 
 	if(state->pcm_interp_index == 0U)
 	{
-		if(!pcm_ring_read_source_sample(state, buffer, true, &state->pcm_current_sample))
+		if(!pcm_ring_read_source_sample(state, config, buffer, true, &state->pcm_current_sample))
 		{
 			pcm_ring_clear(state);
 			channel_stop(state);
 			return 0.0f;
 		}
-		if(!pcm_ring_read_source_sample(state, buffer, false, &state->pcm_next_sample))
+		if(!pcm_ring_read_source_sample(state, config, buffer, false, &state->pcm_next_sample))
 		{
 			sample = state->pcm_current_sample;
 			channel_deactivate_pcm_preserve_buffer(state);
@@ -906,9 +918,9 @@ static float render_pcm_sample(struct ibex_haptics_channel_state *state, const u
 
 	sample = state->pcm_current_sample +
 	         ((state->pcm_next_sample - state->pcm_current_sample) *
-	          ((float)state->pcm_interp_index / (float)state->pcm_interp_count));
+	          ((float)state->pcm_interp_index / (float)config->interp_count));
 	state->pcm_interp_index++;
-	if(state->pcm_interp_index >= state->pcm_interp_count)
+	if(state->pcm_interp_index >= config->interp_count)
 	{
 		state->pcm_interp_index = 0;
 	}
@@ -930,17 +942,16 @@ static float render_effect_sample(struct ibex_haptics_channel_state *state, size
 		case IBEX_HAPTICS_EFFECT_RANDOM_LFO:
 			return render_random_lfo_sample(state);
 		case IBEX_HAPTICS_EFFECT_PCM:
-			return render_pcm_sample(state, haptics_pcm_buffers[channel]);
+			return render_pcm_sample(state, &pcm_config[channel], haptics_pcm_buffers[channel]);
 		case IBEX_HAPTICS_EFFECT_IDLE:
 		default:
 			return 0.0f;
 	}
 }
 
-static float render_output_channel_sample(size_t channel)
+static float render_output_channel_sample(size_t channel, float master_gain)
 {
 	float sample = 0.0f;
-	float master_gain = gain_from_db((int8_t)atomic_get(&haptics_master_gain_db));
 
 	for(size_t slot = 0; slot < IBEX_HAPTICS_EFFECT_SLOT_COUNT; ++slot)
 	{
@@ -1000,6 +1011,7 @@ static bool render_primary_block(nrf_pwm_values_grouped_t *sequence, uint32_t si
 	silence_samples = MIN(silence_samples, IBEX_HAPTICS_PRIMARY_BLOCK_SAMPLES);
 	k_mutex_lock(&haptics_state_mutex, K_FOREVER);
 	active = any_primary_active_locked();
+	float master_gain = gain_from_db((int8_t)atomic_get(&haptics_master_gain_db));
 	for(uint32_t i = 0; i < IBEX_HAPTICS_PRIMARY_BLOCK_SAMPLES; ++i)
 	{
 		float left = 0.0f;
@@ -1007,8 +1019,8 @@ static bool render_primary_block(nrf_pwm_values_grouped_t *sequence, uint32_t si
 
 		if(i >= silence_samples)
 		{
-			left = render_output_channel_sample(IBEX_HAPTICS_INDEX_LEFT_0);
-			right = render_output_channel_sample(IBEX_HAPTICS_INDEX_RIGHT_0);
+			left = render_output_channel_sample(IBEX_HAPTICS_INDEX_LEFT_0, master_gain);
+			right = render_output_channel_sample(IBEX_HAPTICS_INDEX_RIGHT_0, master_gain);
 		}
 		sequence_clear_sample(&sequence[i]);
 		sequence_set_channel(&sequence[i], IBEX_HAPTICS_LEFT_CHANNEL,
@@ -1028,6 +1040,7 @@ static bool render_secondary_block(int16_t *samples, uint32_t silence_frames)
 	silence_frames = MIN(silence_frames, IBEX_HAPTICS_SECONDARY_BLOCK_FRAMES);
 	k_mutex_lock(&haptics_state_mutex, K_FOREVER);
 	active = any_secondary_active_locked();
+	float master_gain = gain_from_db((int8_t)atomic_get(&haptics_master_gain_db));
 	for(uint32_t i = 0; i < IBEX_HAPTICS_SECONDARY_BLOCK_FRAMES; ++i)
 	{
 		float left = 0.0f;
@@ -1035,8 +1048,8 @@ static bool render_secondary_block(int16_t *samples, uint32_t silence_frames)
 
 		if(i >= silence_frames)
 		{
-			left = render_output_channel_sample(IBEX_HAPTICS_INDEX_LEFT_1);
-			right = render_output_channel_sample(IBEX_HAPTICS_INDEX_RIGHT_1);
+			left = render_output_channel_sample(IBEX_HAPTICS_INDEX_LEFT_1, master_gain);
+			right = render_output_channel_sample(IBEX_HAPTICS_INDEX_RIGHT_1, master_gain);
 		}
 		samples[2U * i] = i2s_sample_from_float(left);
 		samples[2U * i + 1U] = i2s_sample_from_float(right);
@@ -1331,6 +1344,10 @@ static int secondary_write_block(void)
 		err = secondary_queue_block(silence_frames);
 		if(err < 0)
 		{
+			if(!haptics_secondary_running && queued_blocks != 0)
+			{
+				secondary_drop();
+			}
 			return secondary_queue_full(err) ? 0 : err;
 		}
 		if(err == 0)
@@ -1461,20 +1478,6 @@ static uint8_t prepare_channels(uint8_t channels)
 	return physical_channels;
 }
 
-static void apply_to_channels(uint8_t channels, enum ibex_haptics_effect_slot slot,
-                              void (*apply)(struct ibex_haptics_channel_state *state, size_t index,
-                                            void *context),
-                              void *context)
-{
-	for(size_t i = 0; i < IBEX_HAPTICS_CHANNEL_COUNT; ++i)
-	{
-		if((channels & channel_mask_from_index(i)) != 0)
-		{
-			apply(&haptics_channels[i][slot], i, context);
-		}
-	}
-}
-
 static uint8_t inactive_slot_channels_locked(uint8_t channels, enum ibex_haptics_effect_slot slot)
 {
 	uint8_t inactive_channels = 0;
@@ -1491,138 +1494,73 @@ static uint8_t inactive_slot_channels_locked(uint8_t channels, enum ibex_haptics
 	return inactive_channels;
 }
 
-struct waveform_context
+static void apply_effect(struct ibex_haptics_channel_state *state, size_t index,
+                         enum ibex_haptics_effect_slot slot, const struct haptics_effect *effect)
 {
-	const void *waveform;
-	uint32_t waveform_len;
-	uint8_t waveform_format;
-	uint32_t waveform_rate_hz;
-	int8_t gain_db;
-};
-
-static void apply_waveform(struct ibex_haptics_channel_state *state, size_t index, void *context)
-{
-	const struct waveform_context *waveform = context;
-
-	channel_start_waveform(state, waveform->waveform, waveform->waveform_len,
-	                       waveform->waveform_format, waveform->waveform_rate_hz, waveform->gain_db,
-	                       channel_sample_rate_hz(index));
+	uint32_t rate = channel_sample_rate_hz(index);
+	switch(slot)
+	{
+		case IBEX_HAPTICS_SLOT_TICK:
+			channel_start_waveform(state, haptics_waveform_tick, ARRAY_SIZE(haptics_waveform_tick),
+			                       HAPTICS_WAVEFORM_TICK_SAMPLE_FORMAT,
+			                       HAPTICS_WAVEFORM_TICK_SAMPLE_RATE_HZ, rate);
+			break;
+		case IBEX_HAPTICS_SLOT_CLICK:
+			channel_start_waveform(
+			    state, haptics_waveform_click, ARRAY_SIZE(haptics_waveform_click),
+			    HAPTICS_WAVEFORM_CLICK_SAMPLE_FORMAT, HAPTICS_WAVEFORM_CLICK_SAMPLE_RATE_HZ, rate);
+			break;
+		case IBEX_HAPTICS_SLOT_SCREAM:
+			channel_start_waveform(state, haptics_waveform_scream,
+			                       ARRAY_SIZE(haptics_waveform_scream),
+			                       HAPTICS_WAVEFORM_SCREAM_SAMPLE_FORMAT,
+			                       HAPTICS_WAVEFORM_SCREAM_SAMPLE_RATE_HZ, rate);
+			break;
+		case IBEX_HAPTICS_SLOT_LFO_TONE:
+			if(effect->type == HAPTICS_EFFECT_TONE)
+			{
+				channel_start_sine(state, rate, effect_frequency_hz(effect), effect->duration_ms,
+				                   effect->gain_db, 0, 0);
+			}
+			else
+			{
+				channel_start_sine(state, rate, effect->frequency_hz, effect->duration_ms,
+				                   effect->gain_db, effect->lfo_frequency_hz, effect->lfo_depth);
+			}
+			break;
+		case IBEX_HAPTICS_SLOT_PULSE:
+			channel_start_pulse(state, rate, effect->on_us, effect->off_us, effect->repeat_count);
+			break;
+		case IBEX_HAPTICS_SLOT_LOG_SWEEP:
+			channel_start_log_sweep(
+			    state, rate, effect->frequency_hz, effect->end_frequency_hz, effect->duration_ms,
+			    effect->gain_db, (effect->invert_channels & channel_mask_from_index(index)) != 0);
+			break;
+		case IBEX_HAPTICS_SLOT_RANDOM_LFO:
+			channel_start_random_lfo(state, rate, effect->frequency_hz, effect->duration_ms,
+			                         effect->gain_db, effect->lfo_frequency_hz);
+			break;
+		case IBEX_HAPTICS_SLOT_PCM:
+			if(effect->type == HAPTICS_EFFECT_STOP_PCM)
+			{
+				channel_stop(state);
+			}
+			else if(effect->type == HAPTICS_EFFECT_PCM_CONFIG)
+			{
+				channel_configure_pcm(state, index, effect->pcm_format);
+			}
+			else
+			{
+				const uint8_t *samples = effect->samples;
+				if(effect->type == HAPTICS_EFFECT_PCM_STEREO && index != IBEX_HAPTICS_INDEX_LEFT_1)
+				{
+					samples += HAPTICS_PCM_STEREO_MAX_SAMPLES;
+				}
+				channel_start_pcm(state, index, samples, effect->sample_count);
+			}
+			break;
+	}
 }
-
-struct sine_context
-{
-	uint16_t frequency_hz;
-	uint16_t duration_ms;
-	int8_t gain_db;
-	float lfo_frequency_hz;
-	uint8_t lfo_depth;
-};
-
-static void apply_sine(struct ibex_haptics_channel_state *state, size_t index, void *context)
-{
-	const struct sine_context *sine = context;
-
-	channel_start_sine(state, channel_sample_rate_hz(index), sine->frequency_hz, sine->duration_ms,
-	                   sine->gain_db, sine->lfo_frequency_hz, sine->lfo_depth);
-}
-
-struct pulse_context
-{
-	uint16_t on_us;
-	uint16_t off_us;
-	uint16_t repeat_count;
-};
-
-static void apply_pulse(struct ibex_haptics_channel_state *state, size_t index, void *context)
-{
-	const struct pulse_context *pulse = context;
-
-	channel_start_pulse(state, channel_sample_rate_hz(index), pulse->on_us, pulse->off_us,
-	                    pulse->repeat_count);
-}
-
-struct log_sweep_context
-{
-	uint8_t invert_channels;
-	uint16_t start_frequency_hz;
-	uint16_t end_frequency_hz;
-	uint16_t duration_ms;
-	int8_t gain_db;
-};
-
-static void apply_log_sweep(struct ibex_haptics_channel_state *state, size_t index, void *context)
-{
-	const struct log_sweep_context *sweep = context;
-	uint8_t channel = channel_mask_from_index(index);
-
-	channel_start_log_sweep(state, channel_sample_rate_hz(index), sweep->start_frequency_hz,
-	                        sweep->end_frequency_hz, sweep->duration_ms, sweep->gain_db,
-	                        (sweep->invert_channels & channel) != 0);
-}
-
-struct random_lfo_context
-{
-	uint16_t frequency_hz;
-	uint16_t duration_ms;
-	int8_t gain_db;
-	float random_rate_hz;
-};
-
-static void apply_random_lfo(struct ibex_haptics_channel_state *state, size_t index, void *context)
-{
-	const struct random_lfo_context *random = context;
-
-	channel_start_random_lfo(state, channel_sample_rate_hz(index), random->frequency_hz,
-	                         random->duration_ms, random->gain_db, random->random_rate_hz);
-}
-
-struct pcm_context
-{
-	const uint8_t *samples;
-	uint8_t sample_count;
-};
-
-static void apply_pcm(struct ibex_haptics_channel_state *state, size_t index, void *context)
-{
-	const struct pcm_context *pcm = context;
-
-	channel_start_pcm(state, index, pcm->samples, pcm->sample_count);
-}
-
-struct pcm_stereo_context
-{
-	const uint8_t *left;
-	const uint8_t *right;
-	uint8_t sample_count;
-};
-
-static void apply_pcm_stereo(struct ibex_haptics_channel_state *state, size_t index, void *context)
-{
-	const struct pcm_stereo_context *pcm = context;
-	const uint8_t *samples = index == IBEX_HAPTICS_INDEX_LEFT_1 ? pcm->left : pcm->right;
-
-	channel_start_pcm(state, index, samples, pcm->sample_count);
-}
-
-struct pcm_config_context
-{
-	uint8_t format;
-};
-
-static void apply_pcm_config(struct ibex_haptics_channel_state *state, size_t index, void *context)
-{
-	const struct pcm_config_context *config = context;
-
-	channel_configure_pcm(state, index, config->format);
-}
-
-static void apply_stop(struct ibex_haptics_channel_state *state, size_t index, void *context)
-{
-	ARG_UNUSED(index);
-	ARG_UNUSED(context);
-	channel_stop(state);
-}
-
 static void wake_output_channels(uint8_t channels)
 {
 	if((channels & HAPTICS_CHANNELS_PRIMARY) != 0)
@@ -1635,52 +1573,30 @@ static void wake_output_channels(uint8_t channels)
 	}
 }
 
-static int submit_channels(uint8_t channels, enum ibex_haptics_effect_slot slot,
-                           void (*apply)(struct ibex_haptics_channel_state *state, size_t index,
-                                         void *context),
-                           void *context, uint32_t sample_count)
+static int submit_channels(const struct haptics_effect *effect, enum ibex_haptics_effect_slot slot,
+                           uint32_t sample_count)
 {
-	channels = prepare_channels(channels);
-	if(channels == 0)
-	{
-		return 0;
-	}
-
-	k_mutex_lock(&haptics_state_mutex, K_FOREVER);
-	apply_to_channels(channels, slot, apply, context);
-	k_mutex_unlock(&haptics_state_mutex);
-
-	atomic_inc(&haptics_play_started);
-	atomic_set(&haptics_last_play_channels, channels);
-	atomic_set(&haptics_last_sample_count, sample_count);
-	atomic_set(&haptics_last_play_err, 0);
-	wake_output_channels(channels);
-	return 0;
-}
-
-static int submit_channels_start(uint8_t channels, enum ibex_haptics_effect_slot slot,
-                                 void (*apply)(struct ibex_haptics_channel_state *state,
-                                               size_t index, void *context),
-                                 void *context, uint32_t sample_count)
-{
+	uint8_t channels;
 	uint8_t play_channels;
 
-	channels = prepare_channels(channels);
+	channels = prepare_channels(effect->channels);
 	if(channels == 0)
 	{
 		return 0;
 	}
 
 	k_mutex_lock(&haptics_state_mutex, K_FOREVER);
-	/*
-	 * Keep repeated short fixed-waveform feedback from restarting its attack while it is
-	 * already sounding. Synthesized effects use submit_channels() because OFW replaces
-	 * their per-output slot when a new start command is dequeued.
+	/* A tick or click already sounding finishes its attack. Synthesized effects replace the slot.
 	 */
-	play_channels = inactive_slot_channels_locked(channels, slot);
-	if(play_channels != 0)
+	play_channels = (slot == IBEX_HAPTICS_SLOT_TICK || slot == IBEX_HAPTICS_SLOT_CLICK)
+	                    ? inactive_slot_channels_locked(channels, slot)
+	                    : channels;
+	for(size_t i = 0; i < IBEX_HAPTICS_CHANNEL_COUNT; ++i)
 	{
-		apply_to_channels(play_channels, slot, apply, context);
+		if(play_channels & channel_mask_from_index(i))
+		{
+			apply_effect(&haptics_channels[i][slot], i, slot, effect);
+		}
 	}
 	k_mutex_unlock(&haptics_state_mutex);
 
@@ -1804,176 +1720,45 @@ int haptics_backend_effect(const struct haptics_effect *effect)
 	switch(effect->type)
 	{
 		case HAPTICS_EFFECT_STOP:
-			/* OFW routes generic OFF through cleanup slot 9 and does not interrupt active slots. */
 			return 0;
 		case HAPTICS_EFFECT_STOP_PCM:
-			return submit_channels(effect->channels, IBEX_HAPTICS_SLOT_PCM, apply_stop, NULL, 0);
+		case HAPTICS_EFFECT_PCM_CONFIG:
+			return submit_channels(effect, IBEX_HAPTICS_SLOT_PCM, 0);
+		case HAPTICS_EFFECT_PCM_S8:
+		case HAPTICS_EFFECT_PCM_STEREO:
+			return submit_channels(effect, IBEX_HAPTICS_SLOT_PCM, effect->sample_count);
 		case HAPTICS_EFFECT_BUTTON_PULSE:
 		case HAPTICS_EFFECT_TICK:
 		case HAPTICS_EFFECT_PULSE_ONE_SHOT:
-		{
-			struct waveform_context context = {
-				.waveform = haptics_waveform_tick,
-				.waveform_len = ARRAY_SIZE(haptics_waveform_tick),
-				.waveform_format = HAPTICS_WAVEFORM_TICK_SAMPLE_FORMAT,
-				.waveform_rate_hz = HAPTICS_WAVEFORM_TICK_SAMPLE_RATE_HZ,
-				.gain_db = effect->gain_db,
-			};
-
-			return submit_channels_start(effect->channels, IBEX_HAPTICS_SLOT_TICK, apply_waveform,
-			                             &context, ARRAY_SIZE(haptics_waveform_tick));
-		}
+			return submit_channels(effect, IBEX_HAPTICS_SLOT_TICK,
+			                       ARRAY_SIZE(haptics_waveform_tick));
 		case HAPTICS_EFFECT_CLICK:
 		case HAPTICS_EFFECT_PULSE_CLICK:
-		{
-			struct waveform_context context = {
-				.waveform = haptics_waveform_click,
-				.waveform_len = ARRAY_SIZE(haptics_waveform_click),
-				.waveform_format = HAPTICS_WAVEFORM_CLICK_SAMPLE_FORMAT,
-				.waveform_rate_hz = HAPTICS_WAVEFORM_CLICK_SAMPLE_RATE_HZ,
-				.gain_db = effect->gain_db,
-			};
-
-			return submit_channels_start(effect->channels, IBEX_HAPTICS_SLOT_CLICK, apply_waveform,
-			                             &context, ARRAY_SIZE(haptics_waveform_click));
-		}
-		case HAPTICS_EFFECT_TONE:
-		{
-			uint32_t frequency_hz = effect_frequency_hz(effect);
-			struct sine_context context = {
-				.frequency_hz = frequency_hz,
-				.duration_ms = effect->duration_ms,
-				.gain_db = effect->gain_db,
-				.lfo_frequency_hz = 0.0f,
-				.lfo_depth = 0,
-			};
-
-			return submit_channels(
-			    effect->channels, IBEX_HAPTICS_SLOT_LFO_TONE, apply_sine, &context,
-			    samples_from_duration(IBEX_HAPTICS_PRIMARY_SAMPLE_RATE_HZ, effect->duration_ms));
-		}
-		case HAPTICS_EFFECT_LFO_TONE:
-		{
-			struct sine_context context = {
-				.frequency_hz = effect->frequency_hz,
-				.duration_ms = effect->duration_ms,
-				.gain_db = effect->gain_db,
-				.lfo_frequency_hz = effect->lfo_frequency_hz,
-				.lfo_depth = effect->lfo_depth,
-			};
-
-			return submit_channels(
-			    effect->channels, IBEX_HAPTICS_SLOT_LFO_TONE, apply_sine, &context,
-			    samples_from_duration(IBEX_HAPTICS_PRIMARY_SAMPLE_RATE_HZ, effect->duration_ms));
-		}
-		case HAPTICS_EFFECT_PULSE_PERIODIC:
-		{
-			struct pulse_context context = {
-				.on_us = effect->on_us,
-				.off_us = effect->off_us,
-				.repeat_count = effect->repeat_count,
-			};
-
-			return submit_channels(
-			    effect->channels, IBEX_HAPTICS_SLOT_PULSE, apply_pulse, &context,
-			    samples_from_duration(IBEX_HAPTICS_PRIMARY_SAMPLE_RATE_HZ, effect->duration_ms));
-		}
-		case HAPTICS_EFFECT_LOG_SWEEP:
-		{
-			struct log_sweep_context context = {
-				.invert_channels = effect->invert_channels,
-				.start_frequency_hz = effect->frequency_hz,
-				.end_frequency_hz = effect->end_frequency_hz,
-				.duration_ms = effect->duration_ms,
-				.gain_db = effect->gain_db,
-			};
-
-			return submit_channels(
-			    effect->channels, IBEX_HAPTICS_SLOT_LOG_SWEEP, apply_log_sweep, &context,
-			    samples_from_duration(IBEX_HAPTICS_PRIMARY_SAMPLE_RATE_HZ, effect->duration_ms));
-		}
-		case HAPTICS_EFFECT_RANDOM_LFO:
-		{
-			struct random_lfo_context context = {
-				.frequency_hz = effect->frequency_hz,
-				.duration_ms = effect->duration_ms,
-				.gain_db = effect->gain_db,
-				.random_rate_hz = effect->lfo_frequency_hz,
-			};
-
-			return submit_channels(
-			    effect->channels, IBEX_HAPTICS_SLOT_RANDOM_LFO, apply_random_lfo, &context,
-			    samples_from_duration(IBEX_HAPTICS_SECONDARY_SAMPLE_RATE_HZ, effect->duration_ms));
-		}
-		case HAPTICS_EFFECT_PCM_CONFIG:
-		{
-			struct pcm_config_context context = {
-				.format = effect->pcm_format,
-			};
-
-			return submit_channels(effect->channels, IBEX_HAPTICS_SLOT_PCM, apply_pcm_config,
-			                       &context, 0);
-		}
-		case HAPTICS_EFFECT_PCM_S8:
-		{
-			struct pcm_context context = {
-				.samples = effect->samples,
-				.sample_count = effect->sample_count,
-			};
-
-			return submit_channels(effect->channels, IBEX_HAPTICS_SLOT_PCM, apply_pcm, &context,
-			                       effect->sample_count);
-		}
-		case HAPTICS_EFFECT_PCM_STEREO:
-		{
-			struct pcm_stereo_context context = {
-				.left = effect->samples,
-				.right = &effect->samples[HAPTICS_PCM_STEREO_MAX_SAMPLES],
-				.sample_count = effect->sample_count,
-			};
-
-			/* Fill and activate both streams under one lock, then wake I2S once. */
-			return submit_channels(effect->channels, IBEX_HAPTICS_SLOT_PCM, apply_pcm_stereo,
-			                       &context, effect->sample_count);
-		}
+			return submit_channels(effect, IBEX_HAPTICS_SLOT_CLICK,
+			                       ARRAY_SIZE(haptics_waveform_click));
 		case HAPTICS_EFFECT_SCREAM:
-		{
-			struct waveform_context context = {
-				.waveform = haptics_waveform_scream,
-				.waveform_len = ARRAY_SIZE(haptics_waveform_scream),
-				.waveform_format = HAPTICS_WAVEFORM_SCREAM_SAMPLE_FORMAT,
-				.waveform_rate_hz = HAPTICS_WAVEFORM_SCREAM_SAMPLE_RATE_HZ,
-				.gain_db = effect->gain_db,
-			};
-
-			return submit_channels(effect->channels, IBEX_HAPTICS_SLOT_SCREAM, apply_waveform,
-			                       &context, ARRAY_SIZE(haptics_waveform_scream));
-		}
+			return submit_channels(effect, IBEX_HAPTICS_SLOT_SCREAM,
+			                       ARRAY_SIZE(haptics_waveform_scream));
+		case HAPTICS_EFFECT_TONE:
+		case HAPTICS_EFFECT_LFO_TONE:
+			return submit_channels(
+			    effect, IBEX_HAPTICS_SLOT_LFO_TONE,
+			    samples_from_duration(IBEX_HAPTICS_PRIMARY_SAMPLE_RATE_HZ, effect->duration_ms));
+		case HAPTICS_EFFECT_PULSE_PERIODIC:
+			return submit_channels(
+			    effect, IBEX_HAPTICS_SLOT_PULSE,
+			    samples_from_duration(IBEX_HAPTICS_PRIMARY_SAMPLE_RATE_HZ, effect->duration_ms));
+		case HAPTICS_EFFECT_LOG_SWEEP:
+			return submit_channels(
+			    effect, IBEX_HAPTICS_SLOT_LOG_SWEEP,
+			    samples_from_duration(IBEX_HAPTICS_PRIMARY_SAMPLE_RATE_HZ, effect->duration_ms));
+		case HAPTICS_EFFECT_RANDOM_LFO:
+			return submit_channels(
+			    effect, IBEX_HAPTICS_SLOT_RANDOM_LFO,
+			    samples_from_duration(IBEX_HAPTICS_SECONDARY_SAMPLE_RATE_HZ, effect->duration_ms));
 		default:
 			return -EINVAL;
 	}
-}
-
-int haptics_backend_pulse(void)
-{
-	struct haptics_effect effect = {
-		.type = HAPTICS_EFFECT_BUTTON_PULSE,
-		.channels = HAPTICS_CHANNELS_PRIMARY,
-	};
-
-	return haptics_backend_effect(&effect);
-}
-
-int haptics_backend_tone(uint32_t frequency_hz, uint32_t duration_ms)
-{
-	struct haptics_effect effect = {
-		.type = HAPTICS_EFFECT_TONE,
-		.channels = HAPTICS_CHANNELS_PRIMARY,
-		.frequency_hz = MIN(frequency_hz, (uint32_t)UINT16_MAX),
-		.duration_ms = MIN(duration_ms, (uint32_t)UINT16_MAX),
-	};
-
-	return haptics_backend_effect(&effect);
 }
 
 int haptics_backend_get_debug(struct haptics_backend_debug *debug)
