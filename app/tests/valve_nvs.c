@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -172,6 +173,11 @@ static bool test_empty_image(void)
 	CHECK(valve_nvs_read(&nvs, 1U, &value, sizeof(value)) == -ENOENT);
 	CHECK(fnv1a32(&image) == before);
 	CHECK(image.reads > 0U);
+	image.data[0] = 0U;
+	CHECK(valve_nvs_open(&nvs, memory_read, &image, sizeof(image.data)) == -EIO);
+	image_reset(&image);
+	fixture_ate(&image, 0U, FIRST_ATE_OFFSET, 1U, FIRST_ATE_OFFSET - 8U, 1U, 0xffU);
+	CHECK(valve_nvs_open(&nvs, memory_read, &image, sizeof(image.data)) == -EIO);
 	return true;
 }
 
@@ -328,7 +334,6 @@ static bool test_bad_layouts_fail_closed(void)
 	CHECK(valve_nvs_open(&nvs, memory_read, &image, sizeof(image.data)) == 0);
 	CHECK(valve_nvs_open(&nvs, memory_read, &image, sizeof(image.data) - 1U) == -EINVAL);
 	CHECK(valve_nvs_read(&nvs, 1U, NULL, 0U) == -EACCES);
-	image.reads = 0U;
 
 	image_reset(&image);
 	image.fail_after = 0;

@@ -417,7 +417,11 @@ int valve_nvs_open(struct valve_nvs *nvs, valve_nvs_read_cb_t read, const void *
 
 			aligned_end = (aligned_end + VALVE_NVS_WRITE_BLOCK_SIZE - 1U) &
 			              ~(VALVE_NVS_WRITE_BLOCK_SIZE - 1U);
-			data_end = nvs_address(address_sector(address), (uint16_t)aligned_end);
+			uint32_t end = nvs_address(address_sector(address), (uint16_t)aligned_end);
+			if(end > data_end)
+			{
+				data_end = end;
+			}
 			if(nvs->next_ate == data_end && ate.len != 0U)
 			{
 				return -EIO;
@@ -428,6 +432,11 @@ int valve_nvs_open(struct valve_nvs *nvs, valve_nvs_read_cb_t read, const void *
 			return -EIO;
 		}
 		nvs->next_ate -= VALVE_NVS_ATE_SIZE;
+	}
+
+	if(nvs->next_ate < data_end)
+	{
+		return -EIO;
 	}
 
 	/*
