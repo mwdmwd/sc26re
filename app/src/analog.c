@@ -431,7 +431,7 @@ int analog_battery_voltage_samples_mv(uint16_t *samples, size_t sample_count)
 #endif
 }
 
-int analog_read_report(struct controller_report *report)
+static int scan_report(struct controller_report *report)
 {
 	int16_t samples[ANALOG_CHANNEL_COUNT * ANALOG_SAMPLE_COUNT];
 	int32_t averaged[ANALOG_CHANNEL_COUNT] = { 0 };
@@ -445,25 +445,12 @@ int analog_read_report(struct controller_report *report)
 		.buffer_size = sizeof(samples),
 		.resolution = 12,
 	};
-	int disable_err;
 	int err;
 
-	if(!analog_ready)
-	{
-		return -ENODEV;
-	}
-
-	err = analog_inputs_take();
+	err = adc_read(analog_channels[0].dev, &sequence);
 	if(err)
 	{
 		return err;
-	}
-
-	err = adc_read(analog_channels[0].dev, &sequence);
-	disable_err = analog_inputs_put();
-	if(err || disable_err)
-	{
-		return err ? err : disable_err;
 	}
 
 	for(size_t sample = 0; sample < ANALOG_SAMPLE_COUNT; ++sample)
@@ -479,7 +466,7 @@ int analog_read_report(struct controller_report *report)
 		err = adc_raw_to_millivolts_dt(&analog_channels[channel], &averaged[channel]);
 		if(err)
 		{
-			LOG_WRN("SAADC channel %u raw-to-mV conversion failed: %d", channel, err);
+			LOG_WRN("SAADC channel %zu raw-to-mV conversion failed: %d", channel, err);
 			return err;
 		}
 	}
@@ -516,4 +503,20 @@ int analog_read_report(struct controller_report *report)
 	}
 
 	return 0;
+}
+
+int analog_read_report(struct controller_report *report)
+{
+	if(!analog_ready)
+	{
+		return -ENODEV;
+	}
+	int err = analog_inputs_take();
+	if(err)
+	{
+		return err;
+	}
+	err = scan_report(report);
+	int disable_err = analog_inputs_put();
+	return err ? err : disable_err;
 }
