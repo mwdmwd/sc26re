@@ -138,10 +138,15 @@ static bool charge_full(void)
 
 static enum charge_mode_result charge_mode_check_exit(void)
 {
+	if(power_is_shutting_down())
+	{
+		return CHARGE_MODE_POWERING_OFF;
+	}
 	if(!charge_mode_contact_present())
 	{
 		LOG_INF("charger removed, powering off");
 		power_off();
+		return CHARGE_MODE_POWERING_OFF;
 	}
 	if(transport_usb_configured())
 	{

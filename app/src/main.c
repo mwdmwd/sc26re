@@ -161,6 +161,10 @@ int main(void)
 		}
 	}
 	charge_result = charge_mode_run_if_needed();
+	if(power_is_shutting_down())
+	{
+		return 0;
+	}
 	usb_vbus_charge_radio = charge_result == CHARGE_MODE_POWER_ON_RADIO &&
 	                        transport_usb_attached() &&
 	                        !transport_usb_configured();
@@ -195,7 +199,7 @@ int main(void)
 	(void)ibex_setting_get(SETTING_SLEEP_INACTIVITY_TIMEOUT, &inactivity_timeout_seconds);
 	last_activity_ms = k_uptime_get();
 
-	for(;;)
+	while(!power_is_shutting_down())
 	{
 		struct controller_report current;
 		int16_t timeout_seconds = inactivity_timeout_seconds;
@@ -219,6 +223,7 @@ int main(void)
 			LOG_INF("input inactive for %d seconds: shutting down", inactivity_timeout_seconds);
 			last_activity_ms = now_ms;
 			power_off();
+			break;
 		}
 		if((current.buttons & BIT(CONTROLLER_BUTTON_STEAM)) != 0U)
 		{
@@ -230,6 +235,7 @@ int main(void)
 			{
 				LOG_INF("Steam held: shutting down");
 				power_off_after_buttons_released(BIT(CONTROLLER_BUTTON_STEAM));
+				break;
 			}
 		}
 		else

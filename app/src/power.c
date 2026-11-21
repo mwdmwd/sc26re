@@ -71,9 +71,6 @@ static void power_arm_systemoff_wake(void)
 
 #if DT_NODE_HAS_STATUS(STEAM_BUTTON_NODE, okay)
 	nrf_gpio_cfg_sense_set(STEAM_WAKE_PIN, STEAM_WAKE_SENSE);
-	LOG_INF("armed Steam button as sole SYSTEMOFF GPIO wake source");
-#else
-	LOG_WRN("no Steam button alias; SYSTEMOFF has no GPIO wake source");
 #endif
 }
 
@@ -92,7 +89,6 @@ static void power_enter_system_off(void)
 	int err;
 	bool waiting_for_external_power = false;
 
-	power_arm_systemoff_wake();
 	if(IS_ENABLED(CONFIG_IBEX_BATTERY))
 	{
 		for(;;)
@@ -137,6 +133,11 @@ static void power_enter_system_off(void)
 			LOG_WRN("MP2733 shipping mode failed: %d; falling back to MCU SYSTEMOFF", err);
 		}
 	}
+#if !DT_NODE_HAS_STATUS(STEAM_BUTTON_NODE, okay)
+	LOG_WRN("no Steam button alias; SYSTEMOFF has no GPIO wake source");
+#endif
+	(void)irq_lock();
+	power_arm_systemoff_wake();
 	sys_poweroff();
 #else
 	sys_reboot(SYS_REBOOT_COLD);
@@ -179,6 +180,11 @@ int power_reboot_normal(void)
 {
 	sys_reboot(SYS_REBOOT_COLD);
 	return 0;
+}
+
+bool power_is_shutting_down(void)
+{
+	return atomic_get(&power_off_claimed) != 0;
 }
 
 void power_off(void)
