@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <errno.h>
 #include <stdint.h>
-#if defined(CONFIG_SETTINGS_NVS)
+#if defined(CONFIG_SETTINGS_NVS) || (defined(CONFIG_SC26RE_OTA) && defined(CONFIG_SETTINGS))
 #include "settings_priv.h"
+#endif
+#if defined(CONFIG_SETTINGS_NVS)
 #include <zephyr/kvss/nvs.h>
 #endif
 #include <string.h>
@@ -780,6 +782,33 @@ int valve_settings_commit(const char *path)
 	k_mutex_unlock(&valve_settings_commit_mutex);
 	return err;
 }
+
+#if CONFIG_SC26RE_OTA
+bool valve_settings_ota_lock(void)
+{
+	k_mutex_lock(&valve_settings_commit_mutex, K_FOREVER);
+#if FIXED_PARTITION_EXISTS(storage_partition)
+	/* A raw restore owns the unmounted partition between writes until reboot. */
+	if(raw_restore_active)
+	{
+		k_mutex_unlock(&valve_settings_commit_mutex);
+		return false;
+	}
+#endif
+#if CONFIG_SETTINGS
+	settings_lock_take();
+#endif
+	return true;
+}
+
+void valve_settings_ota_unlock(void)
+{
+#if CONFIG_SETTINGS
+	settings_lock_release();
+#endif
+	k_mutex_unlock(&valve_settings_commit_mutex);
+}
+#endif
 
 int valve_settings_save_esb_bond(uint8_t slot, const uint8_t *bond, size_t len, bool select)
 {

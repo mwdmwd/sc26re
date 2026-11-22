@@ -12,6 +12,9 @@
 #include "ibex_settings_registry.h"
 #include "imu.h"
 #include "lizard.h"
+#if CONFIG_SC26RE_OTA
+#include "ota.h"
+#endif
 #include "power.h"
 #include "valve_feature.h"
 #include "valve_identity.h"
@@ -179,6 +182,10 @@ static const char *feature_opcode_name(uint8_t opcode)
 		NAME(DELETE_SETTING)
 		NAME(GET_SYSTEM_INFO)
 		NAME(WRITE_PROVISIONING)
+#if CONFIG_SC26RE_OTA
+		case OTA_FEATURE_OPCODE:
+			return "OTA_RAM";
+#endif
 #undef NAME
 		default:
 			return "?";
@@ -731,7 +738,31 @@ ssize_t valve_feature_prepare_response(enum valve_feature_link link, const uint8
 ssize_t valve_feature_respond(enum valve_feature_link link, const uint8_t *request,
                               size_t request_len, uint8_t *response, size_t response_capacity)
 {
-	int err = valve_feature_handle_request(link, request, request_len);
+	int err = feature_validate_request(request, request_len);
+
+	if(!err)
+	{
+#if CONFIG_SC26RE_OTA
+		const uint8_t *inner = request;
+		size_t len = request_len;
+
+		strip_report_id(&inner, &len);
+		if(inner[0] == OTA_FEATURE_OPCODE)
+		{
+			err = -EINVAL;
+			if(feature_request_body(inner, len, &inner, &len))
+			{
+				err = ota_feature_respond(link, inner, len, response, response_capacity);
+			}
+			if(err < 0 && response != NULL)
+			{
+				memset(response, 0, response_capacity);
+			}
+			return err;
+		}
+#endif
+		err = handle_feature_request(link, request, request_len);
+	}
 
 	if(err)
 	{

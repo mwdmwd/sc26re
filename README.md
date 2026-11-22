@@ -127,7 +127,20 @@ For an initial flash from the USB HID runtime, the helper can request ISP mode a
 make app-ibex-flash IBEX_SERIAL=<controller serial>
 ```
 
-Subsequent updates from the custom firmware can use the HID feature channel, or the `power reboot_isp` shell command, to return to the bootloader.
+Once the custom firmware is installed, Ibex can be updated over USB HID or ESB (puck) preserving the CFW NVS.
+Only ESB is supported on the micro:bit.
+ESB updates require puck firmware `PROTEUS_FW_6A3BFE78` or newer.
+To allow a wireless update, hold View and Menu on Ibex or A and B on the micro:bit for two seconds when prompted.
+
+```sh
+make app-ibex-ota IBEX_SERIAL=<controller-serial>
+make app-microbit-ota MICROBIT_SERIAL=<controller-serial>
+```
+
+Power loss during a wireless update can require wired recovery.
+For bootstrap, probing and recovery, see the [SRAM updater guide](app/ota_ram/README.md).
+
+The HID feature channel and the `power reboot_isp` shell command can also return Ibex to the bootloader.
 
 ## Safety, warranty, etc.
 

@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SC26re user <@>
+Date: Sun, 22 Nov 2026 07:19:06 +0100
+Subject: [PATCH] drivers: usb: expose the nRF USBD handoff boundary
+
+Report when EasyDMA is idle and an accepted control transfer can finish
+in hardware. Leave pending SETUP and bus reset events for the new owner.
+
+diff --git a/drivers/usb/udc/udc_nrf.c b/drivers/usb/udc/udc_nrf.c
+index d058d1fab04..68603f417b1 100644
+--- a/drivers/usb/udc/udc_nrf.c
++++ b/drivers/usb/udc/udc_nrf.c
+@@ -10,6 +10,7 @@
+ 
+ #include <zephyr/kernel.h>
+ #include <zephyr/drivers/usb/udc.h>
++#include <zephyr/drivers/usb/udc_nrf.h>
+ #include <zephyr/drivers/clock_control.h>
+ #include <zephyr/drivers/clock_control/nrf_clock_control.h>
+ #include <zephyr/dt-bindings/regulator/nrf5x.h>
+@@ -181,6 +182,18 @@ static K_CONDVAR_DEFINE(ep_dequeued);
+  */
+ static K_SEM_DEFINE(dma_available, 1, 1);
+ 
++/* A newer SETUP may interrupt software finishing the previous control request. */
++static uint32_t setup_received;
++static uint32_t setup_dispatched;
++static uint32_t setup_finished;
++
++bool udc_nrf_handoff_ready(bool keep_control)
++{
++	return k_sem_count_get(&dma_available) != 0 &&
++	       (!keep_control || setup_finished == setup_received ||
++		NRF_USBD->EVENTS_EP0SETUP || NRF_USBD->EVENTS_USBRESET);
++}
++
+ /* Endpoint on which DMA was started. */
+ static nrf_usbd_common_ep_t dma_ep;
+ 
+@@ -397,6 +410,7 @@ static inline void usbd_int_rise(void)
+ 
+ static void ev_usbreset_handler(void)
+ {
++	setup_dispatched = setup_finished = setup_received;
+ 	m_bus_suspend = false;
+ 
+ 	LOG_INF("Reset");
+@@ -486,6 +500,7 @@ static void usbd_in_packet_sent(uint8_t ep)
+ 
+ static void ev_setup_handler(void)
+ {
++	setup_received++;
+ 	LOG_DBG("USBD event: Setup (rt:%.2x r:%.2x v:%.4x i:%.4x l:%u )",
+ 		       NRF_USBD->BMREQUESTTYPE, NRF_USBD->BREQUEST,
+ 		       NRF_USBD->WVALUEL | (NRF_USBD->WVALUEH << 8),
+@@ -873,6 +888,7 @@ static void nrf_usbd_legacy_enable(void)
+ 	m_ep_ready = (((1U << NRF_USBD_COMMON_EPIN_CNT) - 1U) << NRF_USBD_COMMON_EPIN_BITPOS_0);
+ 	m_ep_dma_waiting = 0;
+ 	m_ep_armed = 0;
++	setup_dispatched = setup_finished = setup_received;
+ 	m_dma_odd = 0;
+ 	__ASSERT_NO_MSG(k_sem_count_get(&dma_available) == 1);
+ 	usbd_dma_pending_clear();
+@@ -1220,6 +1236,7 @@ static void udc_event_xfer_in_next(const struct device *dev, const uint8_t ep)
+ 				NRF_USBD->TASKS_EP0STATUS = 1;
+ 			}
+ 
++			setup_finished = setup_dispatched;
+ 			/* Controller automatically performs status IN
+ 			 * stage and SW cannot know when it is done.
+ 			 */
+@@ -1258,6 +1275,7 @@ static void udc_event_xfer_in(const struct device *dev, const uint8_t ep)
+ 		/* STALL any further IN tokens, allow status stage */
+ 		NRF_USBD->TASKS_EP0STATUS = 1;
+ 
++		setup_finished = setup_dispatched;
+ 		/* Software won't know when status stage finishes, if we have
+ 		 * status OUT pending, just complete it.
+ 		 */
+@@ -1334,6 +1352,7 @@ static int udc_event_xfer_setup(const struct device *dev)
+ 
+ 	udc_nrf_ctrl_data_in_finished = false;
+ 
++	setup_dispatched = setup_received;
+ 	setup.bmRequestType = NRF_USBD->BMREQUESTTYPE;
+ 	setup.bRequest = NRF_USBD->BREQUEST;
+ 	setup.wValue = NRF_USBD->WVALUEL | (NRF_USBD->WVALUEH << 8);
+@@ -1625,6 +1644,7 @@ static int udc_nrf_ep_set_halt(const struct device *dev,
+ 	if (cfg->addr == USB_CONTROL_EP_OUT ||
+ 	    cfg->addr == USB_CONTROL_EP_IN) {
+ 		NRF_USBD->TASKS_EP0STALL = 1;
++		setup_finished = setup_dispatched;
+ 	} else {
+ 		nrf_usbd_legacy_ep_stall(cfg->addr);
+ 	}
+diff --git a/include/zephyr/drivers/usb/udc_nrf.h b/include/zephyr/drivers/usb/udc_nrf.h
+new file mode 100644
+index 00000000000..3ba65b63453
+--- /dev/null
++++ b/include/zephyr/drivers/usb/udc_nrf.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#ifndef ZEPHYR_INCLUDE_DRIVERS_USB_UDC_NRF_H_
++#define ZEPHYR_INCLUDE_DRIVERS_USB_UDC_NRF_H_
++
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief Check whether firmware can take ownership of the nRF USBD.
++ *
++ * Call with interrupts locked and keep them locked through takeover.
++ * EasyDMA must be idle. When preserving the control pipe, a SETUP already
++ * accepted by the driver must also have reached its status stage or stalled,
++ * unless a pending SETUP or bus reset has superseded it.
++ */
++bool udc_nrf_handoff_ready(bool keep_control);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ZEPHYR_INCLUDE_DRIVERS_USB_UDC_NRF_H_ */

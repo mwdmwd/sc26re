@@ -16,6 +16,9 @@
 #include <zephyr/sys/util.h>
 
 #include "controller.h"
+#if CONFIG_SC26RE_OTA
+#include "ota.h"
+#endif
 #include "puck_interface.h"
 #include "triton_state_report.h"
 #include "valve_feature.h"
@@ -139,6 +142,9 @@ static void puck_fill_status(uint8_t *payload)
 	struct controller_report report;
 
 	hardware_read_report(&report);
+#if CONFIG_SC26RE_OTA
+	report.buttons = ota_filter_buttons(report.buttons);
+#endif
 	triton_state_report_pack_body(payload, PUCK_STATUS_PAYLOAD_SIZE, puck_status_sequence++,
 	                              &report, triton_state_report_timestamp_us());
 }

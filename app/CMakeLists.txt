@@ -7,7 +7,7 @@ list(APPEND BOARD_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(steam_controller)
 
-if(CONFIG_SETTINGS_NVS)
+if(CONFIG_SETTINGS_NVS OR (CONFIG_SC26RE_OTA AND CONFIG_SETTINGS))
 	target_include_directories(app PRIVATE ${ZEPHYR_BASE}/subsys/settings/src)
 endif()
 
@@ -64,27 +64,46 @@ target_sources_ifdef(CONFIG_IBEX_BLE app PRIVATE src/transport_ble.c)
 target_sources_ifdef(CONFIG_IBEX_USB_HID app PRIVATE src/transport_usb.c)
 target_sources_ifdef(CONFIG_IBEX_ESB app PRIVATE src/transport_esb.c)
 target_sources_ifdef(CONFIG_IBEX_ESB app PRIVATE src/esb_backend_direct.c)
+target_sources_ifdef(CONFIG_SC26RE_OTA app PRIVATE src/ota.c src/ota_handoff.c src/ota_trampoline.S)
 target_sources_ifdef(CONFIG_IBEX_RGBW_LED app PRIVATE src/rgbw_led.c)
 target_sources_ifdef(CONFIG_GPIO_GREENPAK app PRIVATE drivers/gpio/gpio_greenpak.c)
 target_sources_ifdef(CONFIG_BOARD_STEAM_CONTROLLER_IBEX app PRIVATE src/valve_nvs.c)
 
 if(CONFIG_BOARD_STEAM_CONTROLLER_IBEX)
-	string(REGEX REPLACE "^0[xX]" "" IBEX_FW_TIMESTAMP "${CONFIG_IBEX_BUILD_TIMESTAMP}")
-	string(TOUPPER "${IBEX_FW_TIMESTAMP}" IBEX_FW_TIMESTAMP)
-	set(IBEX_FW_NAME "IBEX_CUSTOM_${IBEX_FW_TIMESTAMP}.fw")
-	set(IBEX_FW_PATH "${PROJECT_BINARY_DIR}/zephyr/${IBEX_FW_NAME}")
+	set(fw_target ibex)
+	dt_nodelabel(app_partition NODELABEL application_partition REQUIRED)
+	dt_reg_addr(app_base PATH "${app_partition}")
+	dt_reg_size(app_capacity PATH "${app_partition}")
+elseif(CONFIG_BOARD_BBC_MICROBIT_V2 AND CONFIG_SC26RE_OTA)
+	set(fw_target microbit)
+	# This build boots directly from address zero, without MCUboot.
+	set(app_base 0)
+	dt_nodelabel(settings_partition NODELABEL storage_partition REQUIRED)
+	dt_reg_addr(app_capacity PATH "${settings_partition}")
+endif()
 
-	add_custom_command(OUTPUT ${IBEX_FW_PATH}
-		COMMAND ${PYTHON_EXECUTABLE}
-			${CMAKE_CURRENT_SOURCE_DIR}/../scripts/package-ibex-fw.py
-			--input ${PROJECT_BINARY_DIR}/zephyr/${KERNEL_BIN_NAME}
-			--elf ${PROJECT_BINARY_DIR}/zephyr/${KERNEL_ELF_NAME}
-			--output ${IBEX_FW_PATH}
-		DEPENDS zephyr_final ${PROJECT_BINARY_DIR}/zephyr/${KERNEL_ELF_NAME}
-			${PROJECT_BINARY_DIR}/zephyr/${KERNEL_BIN_NAME}
-			${CMAKE_CURRENT_SOURCE_DIR}/../scripts/package-ibex-fw.py
-		COMMENT "Packaging Valve Ibex firmware container"
+if(CONFIG_SC26RE_OTA)
+	add_subdirectory(ota_ram)
+endif()
+
+if(DEFINED fw_target)
+	string(REGEX REPLACE "^0[xX]" "" fw_revision "${CONFIG_IBEX_BUILD_TIMESTAMP}")
+	string(TOUPPER "${fw_target}_CUSTOM_${fw_revision}" fw_name)
+	set(fw_dir ${PROJECT_BINARY_DIR}/zephyr)
+	set(fw_package ${fw_dir}/${fw_name}.fw)
+	set(packager ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/package-ibex-fw.py)
+
+	add_custom_command(OUTPUT ${fw_package}
+		COMMAND ${PYTHON_EXECUTABLE} ${packager}
+			--target ${fw_target}
+			--input ${fw_dir}/${KERNEL_BIN_NAME}
+			--elf ${fw_dir}/${KERNEL_ELF_NAME}
+			--output ${fw_package}
+			--max-size ${app_capacity}
+		DEPENDS zephyr_final ${fw_dir}/${KERNEL_ELF_NAME} ${fw_dir}/${KERNEL_BIN_NAME}
+			${packager} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/firmware_format.py
+		COMMENT "Packaging ${fw_target} firmware container"
 		VERBATIM
 	)
-	add_custom_target(ibex_fw ALL DEPENDS ${IBEX_FW_PATH})
+	add_custom_target(${fw_target}_fw ALL DEPENDS ${fw_package})
 endif()

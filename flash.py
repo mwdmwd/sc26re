@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import stat
@@ -11,12 +12,14 @@ import sys
 import tempfile
 import time
 import zlib
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Iterable, Iterator
-from typing import Any, Self
+from typing import Any, ClassVar, Self
+
+from scripts.firmware_format import FW_MAGIC, OTA_LAYOUTS, validate_vectors
 
 if sys.platform == "darwin":
     try:
@@ -39,12 +42,6 @@ PID_PROTEUS_USB = 0x1304
 PID_NEREID_USB = 0x1305
 
 HID_FEATURE_REPORT_SIZE = 64
-
-FW_MAGIC = {
-    0xD2D86467: "ibex",
-    0x2E795631: "proteus",
-}
-CLASS_MAGIC = {v: k for k, v in FW_MAGIC.items()}
 
 DEFAULT_CONFIG = "hardwareupdater.cfg"
 DEFAULT_MIN_HW_ID = 68
@@ -129,6 +126,69 @@ CFW_NVS_READ_TIMEOUT_SECONDS = 1.5
 CFW_NVS_READ_ATTEMPTS = 4
 CFW_NVS_READ_RETRY_DELAY_SECONDS = 0.15
 
+# SRAM in-place updater protocol. Keep these values in sync with
+# app/src/ota_protocol.h.
+OTA_FEATURE_OPCODE = 0xD0
+OTA_STREAM_REPORT_ID = 0x87
+OTA_PROTOCOL_VERSION = 1
+OTA_IMAGE_MARKER = b"SC26RE-OTA-v1\0"
+OTA_ENTER_TOKEN = 0x21544F47
+OTA_PAGE_SIZE = 4096
+OTA_CHUNK_DATA_MAX = 56
+OTA_MAX_PAGE_CHUNKS = (OTA_PAGE_SIZE + OTA_CHUNK_DATA_MAX - 1) // OTA_CHUNK_DATA_MAX
+OTA_CHUNK_BITMAP_BYTES = (OTA_MAX_PAGE_CHUNKS + 7) // 8
+OTA_PAGE_RETRY_ROUNDS = 8
+OTA_ESB_CHUNK_INTERVAL_SECONDS = 0.002
+OTA_ESB_CHUNK_BACKOFF_SECONDS = 0.002
+OTA_ESB_CHUNK_MAX_INTERVAL_SECONDS = 0.012
+OTA_REQUEST_ATTEMPTS = 4
+OTA_REQUEST_TIMEOUT_SECONDS = 2.0
+OTA_HANDOFF_TIMEOUT_SECONDS = 6.0
+OTA_HANDOFF_RETRY_SECONDS = 1.5
+OTA_RESTART_TIMEOUT_SECONDS = 20.0
+OTA_CONFIRM_TIMEOUT_SECONDS = 58.0
+OTA_CONFIRM_BUTTONS = {"ibex": "View + Menu", "microbit": "A+B"}
+OTA_ESB_ARM_TIMEOUT_SECONDS = 10.0
+OTA_CMD_HELLO = 1
+OTA_CMD_PREPARE = 2
+OTA_CMD_AUTHORIZE = 3
+OTA_CMD_ENTER = 4
+OTA_CMD_PAGE_BEGIN = 5
+OTA_CMD_PAGE_COMMIT = 6
+OTA_CMD_FINALIZE = 7
+OTA_CMD_ABORT_TO_RECOVERY = 8
+OTA_CMD_ACTIVATE = 9
+OTA_CMD_EXIT = 10
+OTA_CMD_ESB_ARM = 11
+OTA_CMD_ESB_DISARM = 12
+OTA_PHASE_APPLICATION = 1
+OTA_PHASE_RAM = 2
+OTA_PHASE_RECEIVING = 3
+OTA_PHASE_READY = 4
+OTA_PHASE_FAILED = 5
+OTA_STATUS_NOT_AUTHORIZED = 14
+OTA_STATUS_INCOMPLETE = 16
+OTA_STATUS_NAMES = {
+    0: "ok",
+    1: "bad command",
+    2: "bad length",
+    3: "bad state",
+    4: "bad sequence",
+    5: "bad transport",
+    6: "bad image",
+    7: "bad page",
+    8: "bad CRC",
+    9: "flash failure",
+    10: "readback verification failure",
+    11: "power-fail warning",
+    12: "internal failure",
+    13: "protocol version mismatch",
+    14: "physical authorization required",
+    15: "SHA-256 mismatch",
+    16: "incomplete page",
+    17: "settings restore in progress",
+}
+
 
 class ToolError(Exception):
     pass
@@ -161,6 +221,48 @@ class BootloaderFrameError(ToolError):
 
 class HidResponseError(ToolError):
     pass
+
+
+class OtaStatusError(ToolError):
+    pass
+
+
+@dataclass(frozen=True)
+class OtaReply:
+    WIRE_FORMAT: ClassVar[struct.Struct]
+
+    command: int = field(metadata={"wire": "B"})
+    sequence: int = field(metadata={"wire": "H"})
+    status: int = field(metadata={"wire": "B"})
+    phase: int = field(metadata={"wire": "B"})
+    page: int = field(metadata={"wire": "H"})
+    committed_pages: int = field(metadata={"wire": "H"})
+    total_pages: int = field(metadata={"wire": "H"})
+    invalidated: bool = field(metadata={"wire": "?"})
+    app_base: int = field(metadata={"wire": "I"})
+    app_capacity: int = field(metadata={"wire": "I"})
+    chunk_bitmap: bytes = field(
+        default=bytes(OTA_CHUNK_BITMAP_BYTES),
+        metadata={"wire": f"{OTA_CHUNK_BITMAP_BYTES}s"},
+    )
+
+    @classmethod
+    def parse(cls, payload: bytes) -> Self:
+        if len(payload) != cls.WIRE_FORMAT.size:
+            raise HidResponseError(
+                f"ERROR: Malformed OTA response ({len(payload)} bytes): {payload.hex()}"
+            )
+        return cls(*cls.WIRE_FORMAT.unpack(payload))
+
+    def pack(self) -> bytes:
+        if len(self.chunk_bitmap) != OTA_CHUNK_BITMAP_BYTES:
+            raise ValueError(
+                f"Expected {OTA_CHUNK_BITMAP_BYTES}-byte chunk_bitmap, got {len(self.chunk_bitmap)}"
+            )
+        return self.WIRE_FORMAT.pack(*(getattr(self, f.name) for f in fields(self)))
+
+
+OtaReply.WIRE_FORMAT = struct.Struct("<" + "".join(f.metadata["wire"] for f in fields(OtaReply)))
 
 
 def out(*args: Any) -> None:
@@ -231,10 +333,8 @@ class FirmwareImage:
         except Exception as exc:
             raise ToolError("ERROR: INVALID FIRMWARE FILE") from exc
 
-        if target and fw.magic != CLASS_MAGIC[target]:
-            raise ToolError(
-                f"ERROR: Firmware magic 0x{fw.magic:08X} does not match target {target}"
-            )
+        if target and fw.fw_class != target:
+            raise ToolError(f"ERROR: Firmware class {fw.fw_class} does not match target {target}")
         if device_class and fw.fw_class != device_class:
             raise ToolError(
                 f"ERROR: Firmware class {fw.fw_class} does not match device class {device_class}"
@@ -1640,8 +1740,562 @@ def flash_device(device: Device, firmware: FirmwareImage, args: argparse.Namespa
         try:
             backup_path.unlink()
         except OSError as exc:
-            print(f"WARNING: Could not remove verified settings backup {backup_path}: {exc}", file=sys.stderr)
+            print(
+                f"WARNING: Could not remove verified settings backup {backup_path}: {exc}",
+                file=sys.stderr,
+            )
         time.sleep(CFW_NVS_REBOOT_DELAY_SECONDS)
+
+
+def ota_encode_request(sequence: int, command: int, body: bytes = b"") -> bytes:
+    record = struct.pack("<BH", command, sequence & 0xFFFF) + body
+    if len(record) > HID_FEATURE_REPORT_SIZE - 3:
+        raise ToolError(f"ERROR: OTA command {command} record is too large")
+    return bytes([len(record)]) + record
+
+
+def ota_request(
+    handle: Any,
+    sequence: int,
+    command: int,
+    body: bytes = b"",
+    *,
+    attempts: int = OTA_REQUEST_ATTEMPTS,
+    accepted_statuses: tuple[int, ...] = (0,),
+) -> OtaReply:
+    request = ota_encode_request(sequence, command, body)
+    last_error: ToolError | None = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            payload = hid_exchange(
+                handle,
+                0x01,
+                OTA_FEATURE_OPCODE,
+                request,
+                timeout=OTA_REQUEST_TIMEOUT_SECONDS,
+            )
+            if payload is None:
+                raise HidResponseError("ERROR: Empty OTA response")
+            reply = OtaReply.parse(payload)
+            if reply.command != command or reply.sequence != (sequence & 0xFFFF):
+                raise HidResponseError(
+                    "ERROR: Stale OTA response "
+                    f"command={reply.command} sequence={reply.sequence}; "
+                    f"expected command={command} sequence={sequence}"
+                )
+        except ToolError as exc:
+            last_error = exc
+            if attempt != attempts:
+                time.sleep(0.05)
+            continue
+        if reply.status not in accepted_statuses:
+            name = OTA_STATUS_NAMES.get(reply.status, "unknown error")
+            raise OtaStatusError(
+                f"ERROR: OTA command {command} sequence {sequence} failed: {name} ({reply.status})"
+            )
+        return reply
+
+    raise ToolError(
+        f"ERROR: OTA command {command} sequence {sequence} did not complete: {last_error}"
+    )
+
+
+def ota_page_order(payload: bytes) -> list[int]:
+    count = (len(payload) + OTA_PAGE_SIZE - 1) // OTA_PAGE_SIZE
+    return list(range(1, count)) + [0]
+
+
+def ota_page_begin_body(page: int, data: bytes) -> bytes:
+    page_sha256 = hashlib.sha256(data.ljust(OTA_PAGE_SIZE, b"\xff")).digest()
+    return struct.pack("<HH", page, len(data)) + page_sha256
+
+
+def ota_chunk_count(length: int) -> int:
+    return (length + OTA_CHUNK_DATA_MAX - 1) // OTA_CHUNK_DATA_MAX
+
+
+def ota_missing_chunks(chunk_bitmap: bytes, total_chunks: int) -> list[int]:
+    if len(chunk_bitmap) < (total_chunks + 7) // 8:
+        return list(range(total_chunks))
+    return [
+        chunk
+        for chunk in range(total_chunks)
+        if (chunk_bitmap[chunk >> 3] & (1 << (chunk & 7))) == 0
+    ]
+
+
+def ota_encode_stream_chunk(page: int, chunk_index: int, chunk: bytes) -> bytes:
+    if not (0 <= page <= 0xFF):
+        raise ToolError(f"ERROR: OTA stream page index {page} out of range")
+    if not (0 <= chunk_index < OTA_MAX_PAGE_CHUNKS):
+        raise ToolError(f"ERROR: OTA stream chunk index {chunk_index} out of range")
+    if not (1 <= len(chunk) <= OTA_CHUNK_DATA_MAX):
+        raise ToolError(f"ERROR: OTA stream chunk length {len(chunk)} out of range")
+    body = bytearray(3 + OTA_CHUNK_DATA_MAX)
+    body[0] = OTA_FEATURE_OPCODE
+    body[1] = page
+    body[2] = chunk_index
+    body[3 : 3 + len(chunk)] = chunk
+    packet_crc = zlib.crc32(body) & 0xFFFFFFFF
+    return bytes([OTA_STREAM_REPORT_ID]) + bytes(body) + struct.pack("<I", packet_crc)
+
+
+def ota_write_stream_chunks(
+    handle: Any,
+    page: int,
+    data: bytes,
+    missing: list[int],
+    interval_seconds: float,
+) -> str | None:
+    next_send = 0.0
+    for index, chunk_index in enumerate(missing):
+        if interval_seconds > 0.0:
+            if index != 0:
+                remaining = next_send - time.monotonic()
+                if remaining > 0.0:
+                    time.sleep(remaining)
+            next_send = time.monotonic() + interval_seconds
+        offset = chunk_index * OTA_CHUNK_DATA_MAX
+        packet = ota_encode_stream_chunk(
+            page, chunk_index, data[offset : offset + OTA_CHUNK_DATA_MAX]
+        )
+        try:
+            written = handle.write(packet)
+        except (OSError, ValueError) as exc:
+            return f"chunk {chunk_index} write failed ({exc})"
+        if written != len(packet):
+            return f"chunk {chunk_index} short write ({written!r}/{len(packet)})"
+    return None
+
+
+def ota_send_page(
+    handle: Any,
+    sequence: int,
+    page: int,
+    data: bytes,
+    interval_seconds: float,
+) -> tuple[int, bool, float]:
+    total_chunks = ota_chunk_count(len(data))
+    sequence += 1
+    reply = ota_request(handle, sequence, OTA_CMD_PAGE_BEGIN, ota_page_begin_body(page, data))
+    missing = ota_missing_chunks(reply.chunk_bitmap, total_chunks)
+    skipped = not missing
+    write_error = None
+
+    for _ in range(OTA_PAGE_RETRY_ROUNDS):
+        if missing:
+            # A short or failed HID write can still reach the controller.
+            # PAGE_COMMIT reports exactly which chunks it received.
+            write_error = ota_write_stream_chunks(handle, page, data, missing, interval_seconds)
+        sequence += 1
+        commit = ota_request(
+            handle,
+            sequence,
+            OTA_CMD_PAGE_COMMIT,
+            struct.pack("<H", page),
+            accepted_statuses=(0, OTA_STATUS_INCOMPLETE),
+        )
+        if commit.status == 0:
+            return sequence, skipped, interval_seconds
+        missing = ota_missing_chunks(commit.chunk_bitmap, total_chunks)
+        if not missing:
+            raise ToolError(
+                f"ERROR: OTA page {page} reported incomplete with no missing chunks in bitmap"
+            )
+        if interval_seconds > 0.0:
+            interval_seconds = min(
+                OTA_ESB_CHUNK_MAX_INTERVAL_SECONDS,
+                interval_seconds + OTA_ESB_CHUNK_BACKOFF_SECONDS,
+            )
+
+    raise ToolError(
+        f"ERROR: OTA page {page} remained incomplete ({len(missing)}/{total_chunks} chunks missing)"
+        + (f" after {write_error}" if write_error else "")
+    )
+
+
+def ota_hello(handle: Any, sequence: int, *, attempts: int = OTA_REQUEST_ATTEMPTS) -> OtaReply:
+    return ota_request(
+        handle,
+        sequence,
+        OTA_CMD_HELLO,
+        struct.pack("<I", OTA_PROTOCOL_VERSION),
+        attempts=attempts,
+    )
+
+
+def ota_send_transition(handle: Any, sequence: int, command: int) -> None:
+    request = ota_encode_request(sequence, command, struct.pack("<I", OTA_ENTER_TOKEN))
+    try:
+        hid_exchange(
+            handle,
+            0x01,
+            OTA_FEATURE_OPCODE,
+            request,
+            expect_response=False,
+            allow_disconnect=True,
+        )
+    except ToolError:
+        # A transition can complete even when SET_REPORT loses its status
+        # stage. The next HELLO identifies the firmware that is running.
+        pass
+
+
+def ota_reset_runtime(handle: Any, sequence: int, command: int) -> None:
+    for _ in range(OTA_REQUEST_ATTEMPTS):
+        ota_send_transition(handle, sequence, command)
+        sequence += 1
+        try:
+            reply = ota_hello(handle, sequence, attempts=2)
+        except OtaStatusError:
+            raise
+        except ToolError:
+            # The reset disconnects this handle. The caller verifies the
+            # provisioned controller after it re-enumerates.
+            return
+        if reply.phase == OTA_PHASE_APPLICATION:
+            return
+        if command == OTA_CMD_ACTIVATE and reply.phase != OTA_PHASE_READY:
+            raise ToolError(f"ERROR: Cannot activate the OTA image in phase {reply.phase}")
+        if command == OTA_CMD_EXIT and reply.invalidated:
+            return
+        sequence += 1
+    raise ToolError(f"ERROR: OTA runtime still answered after reset command {command}")
+
+
+def ota_exit_if_untouched(handle: Any, sequence: int) -> None:
+    # HELLO establishes a sequence even if the previous command never arrived.
+    try:
+        reply = ota_hello(handle, sequence, attempts=2)
+    except ToolError:
+        # The HELLO write may have succeeded even if its reply was lost.
+        pass
+    else:
+        if reply.phase == OTA_PHASE_APPLICATION or reply.invalidated:
+            return
+    try:
+        ota_reset_runtime(handle, sequence + 1, OTA_CMD_EXIT)
+    except ToolError as exc:
+        diagnostic(f"OTA cleanup: {exc}")
+
+
+class OtaDeviceNotFound(ToolError):
+    pass
+
+
+def find_ota_device(serial: str, transport: str | None, *, verbose: bool = False) -> Device:
+    if provisioned_serial(serial) is None:
+        raise ToolError("ERROR: OTA requires a provisioned controller serial number")
+    devices = enumerate_hid_devices(verbose=verbose)
+    for link, type_id in (("usb", TYPE_TRITON_USB), ("esb", TYPE_TRITON_ESB)):
+        if transport is not None and transport != link:
+            continue
+        matches = [d for d in devices if d.serial_number == serial and d.type_id == type_id]
+        if len(matches) > 1:
+            raise ToolError(f"ERROR: Multiple controllers have serial number {serial} over {link}")
+        if matches:
+            return matches[0]
+    suffix = f" over {transport}" if transport else ""
+    raise OtaDeviceNotFound(f"ERROR: No OTA-capable controller {serial}{suffix}")
+
+
+@contextmanager
+def open_ota_device(device: Device) -> Iterator[Any]:
+    if device.type_id == TYPE_TRITON_USB:
+        with open_update_hid_device(device) as handle:
+            yield handle
+        return
+    handle = open_hid_device(device.hid_path)
+    try:
+        # The puck's USB descriptor identifies the puck. Check the controller
+        # behind it on the very handle that will carry the update.
+        serial = read_runtime_serial(handle, 0xAE, 0x01)
+        if device.serial_number is None or serial != device.serial_number:
+            raise ToolError(
+                f"ERROR: The paired controller no longer matches {device.serial_number}"
+            )
+        yield handle
+    finally:
+        close_device(handle)
+
+
+@contextmanager
+def select_ota_device(
+    serial: str, transport: str | None, *, verbose: bool = False
+) -> Iterator[Device]:
+    try:
+        device = find_ota_device(serial, transport, verbose=verbose)
+    except OtaDeviceNotFound as exc:
+        if transport != "esb":
+            raise
+        discovery_error = exc
+    else:
+        yield device
+        return
+
+    try:
+        usb = find_ota_device(serial, "usb", verbose=verbose)
+    except OtaDeviceNotFound:
+        raise discovery_error from None
+    with open_ota_device(usb) as handle:
+        hello = ota_hello(handle, 1)
+        if hello.phase != OTA_PHASE_APPLICATION:
+            raise discovery_error
+        token = struct.pack("<I", OTA_ENTER_TOKEN)
+        try:
+            ota_request(handle, 2, OTA_CMD_ESB_ARM, token)
+            out("OTA ESB: radio armed temporarily through USB; waiting for the paired puck")
+            deadline = time.monotonic() + OTA_ESB_ARM_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                try:
+                    device = find_ota_device(serial, "esb", verbose=verbose)
+                except OtaDeviceNotFound as exc:
+                    discovery_error = exc
+                    time.sleep(0.1)
+                else:
+                    yield device
+                    return
+            raise ToolError(f"ERROR: Paired controller did not appear over ESB: {discovery_error}")
+        except (ToolError, KeyboardInterrupt, OSError):
+            # ARM may have arrived even if its reply was lost. Only disarm
+            # through the original USB handle, while the application owns it.
+            try:
+                if ota_hello(handle, 3, attempts=2).phase == OTA_PHASE_APPLICATION:
+                    ota_request(handle, 4, OTA_CMD_ESB_DISARM, token)
+            except ToolError:
+                pass
+            raise
+
+
+def ota_transport_name(device: Device) -> str:
+    return "usb" if device.type_id == TYPE_TRITON_USB else "esb"
+
+
+def ota_target(reply: OtaReply) -> str:
+    for board, layout in OTA_LAYOUTS.items():
+        if layout == (reply.app_base, reply.app_capacity):
+            return board
+    raise ToolError(
+        "ERROR: Device advertised an invalid OTA flash range "
+        f"0x{reply.app_base:05x}+0x{reply.app_capacity:x}"
+    )
+
+
+def load_ota_image(path: Path) -> FirmwareImage:
+    firmware = FirmwareImage.load(path)
+    if firmware.fw_class not in OTA_LAYOUTS:
+        raise ToolError(f"ERROR: Unsupported OTA firmware class {firmware.fw_class}")
+    try:
+        validate_vectors(firmware.payload, *OTA_LAYOUTS[firmware.fw_class])
+    except ValueError as exc:
+        raise ToolError(f"ERROR: OTA {exc}") from exc
+    if OTA_IMAGE_MARKER not in firmware.payload:
+        raise ToolError("ERROR: Firmware does not declare OTA v1 support. Use wired flashing.")
+    return firmware
+
+
+def ota_wait_for_ram(handle: Any, sequence: int) -> OtaReply:
+    started = time.monotonic()
+    deadline = started + OTA_HANDOFF_TIMEOUT_SECONDS
+    retry_at = started + OTA_HANDOFF_RETRY_SECONDS
+    detail = "no response"
+    while time.monotonic() < deadline:
+        try:
+            reply = ota_hello(handle, sequence, attempts=1)
+        except OtaStatusError:
+            raise
+        except ToolError as exc:
+            detail = str(exc)
+        else:
+            if reply.phase == OTA_PHASE_RAM and not reply.invalidated:
+                return reply
+            detail = f"reply phase {reply.phase}, invalidated={reply.invalidated}"
+            if reply.phase != OTA_PHASE_APPLICATION or reply.invalidated:
+                raise ToolError(f"ERROR: Unexpected OTA handoff state: {detail}")
+            if time.monotonic() >= retry_at:
+                # ENTER can be lost before reaching the application. Restore
+                # its original sequence so a late handoff error still belongs
+                # to the same poll, and ENTER can be replayed unchanged.
+                try:
+                    before_enter = ota_hello(handle, sequence - 2, attempts=1)
+                except OtaStatusError:
+                    raise
+                except ToolError as exc:
+                    detail = str(exc)
+                else:
+                    if before_enter.phase == OTA_PHASE_APPLICATION:
+                        ota_send_transition(handle, sequence - 1, OTA_CMD_ENTER)
+                retry_at = time.monotonic() + OTA_HANDOFF_RETRY_SECONDS
+        time.sleep(0.1)
+    raise ToolError(f"ERROR: OTA SRAM runtime did not answer: {detail}")
+
+
+def ota_start_handoff(
+    handle: Any,
+    image_size: int,
+    image_crc32: int,
+    transport: str,
+    *,
+    hello: OtaReply | None = None,
+) -> int:
+    sequence = 1
+    if hello is None:
+        hello = ota_hello(handle, sequence)
+    if hello.phase != OTA_PHASE_APPLICATION:
+        raise ToolError("ERROR: Device is already running the OTA SRAM runtime")
+
+    sequence += 1
+    ota_request(
+        handle,
+        sequence,
+        OTA_CMD_PREPARE,
+        struct.pack("<II", image_size, image_crc32),
+    )
+
+    deadline = None
+    accepted_statuses = (0, OTA_STATUS_NOT_AUTHORIZED) if transport == "esb" else (0,)
+    while True:
+        sequence += 1
+        reply = ota_request(
+            handle,
+            sequence,
+            OTA_CMD_AUTHORIZE,
+            accepted_statuses=accepted_statuses,
+        )
+        if reply.status == 0:
+            break
+        if deadline is None:
+            deadline = time.monotonic() + OTA_CONFIRM_TIMEOUT_SECONDS
+            buttons = OTA_CONFIRM_BUTTONS[ota_target(hello)]
+            out(f"OTA ESB: hold {buttons} for two seconds to authorize this update")
+        time.sleep(0.25)
+        if time.monotonic() >= deadline:
+            raise ToolError("ERROR: Timed out waiting for button confirmation")
+
+    sequence += 1
+    ota_send_transition(handle, sequence, OTA_CMD_ENTER)
+    return sequence
+
+
+def ota_wait_for_application(serial: str, transport: str, *, verbose: bool = False) -> str:
+    deadline = time.monotonic() + OTA_RESTART_TIMEOUT_SECONDS
+    last_error: ToolError | None = None
+    transports = (transport, "esb" if transport == "usb" else "usb")
+
+    while time.monotonic() < deadline:
+        for candidate_transport in transports:
+            try:
+                device = find_ota_device(serial, candidate_transport, verbose=verbose)
+                with open_ota_device(device) as handle:
+                    reply = ota_hello(handle, 1, attempts=1)
+                if reply.phase == OTA_PHASE_APPLICATION:
+                    return candidate_transport
+                last_error = ToolError(f"device replied in phase {reply.phase}")
+            except ToolError as exc:
+                last_error = exc
+        time.sleep(0.1)
+
+    raise ToolError(f"ERROR: OTA device did not return to the application: {last_error}")
+
+
+def cmd_ota_probe(args: argparse.Namespace) -> int:
+    if args.requests < 1:
+        raise ToolError("ERROR: OTA probe request count must be positive")
+    if args.interval < 0:
+        raise ToolError("ERROR: OTA probe interval cannot be negative")
+
+    with (
+        select_ota_device(args.serial, args.transport, verbose=args.verbose) as device,
+        open_ota_device(device) as handle,
+    ):
+        requested_transport = ota_transport_name(device)
+        sequence = ota_start_handoff(handle, OTA_PAGE_SIZE, 0, requested_transport) + 1
+        try:
+            ota_wait_for_ram(handle, sequence)
+            for _ in range(args.requests - 1):
+                time.sleep(args.interval)
+                sequence += 1
+                reply = ota_hello(handle, sequence)
+                if reply.phase != OTA_PHASE_RAM or reply.invalidated:
+                    raise ToolError(
+                        f"ERROR: OTA probe received phase={reply.phase} "
+                        f"invalidated={reply.invalidated}"
+                    )
+        finally:
+            ota_exit_if_untouched(handle, sequence + 1)
+
+    returned_transport = ota_wait_for_application(
+        args.serial, requested_transport, verbose=args.verbose
+    )
+    out(
+        f"OTA {requested_transport.upper()} SRAM probe passed "
+        f"({args.requests} requests, flash untouched); "
+        f"application returned over {returned_transport.upper()} after normal reset"
+    )
+    return 0
+
+
+def cmd_ota(args: argparse.Namespace) -> int:
+    firmware = load_ota_image(Path(args.firmware))
+    with (
+        select_ota_device(args.serial, args.transport, verbose=args.verbose) as device,
+        open_ota_device(device) as handle,
+    ):
+        transport = ota_transport_name(device)
+        hello = ota_hello(handle, 1)
+        target = ota_target(hello)
+        if firmware.fw_class != target:
+            raise ToolError(f"ERROR: Firmware class {firmware.fw_class} does not match {target}")
+        sequence = ota_start_handoff(
+            handle,
+            len(firmware.payload),
+            firmware.crc32,
+            transport,
+            hello=hello,
+        )
+        sequence += 1
+        try:
+            reply = ota_wait_for_ram(handle, sequence)
+            if (reply.app_base, reply.app_capacity) != (hello.app_base, hello.app_capacity):
+                raise ToolError("ERROR: OTA flash layout changed during handoff")
+
+            page_order = ota_page_order(firmware.payload)
+            chunk_interval = OTA_ESB_CHUNK_INTERVAL_SECONDS if transport == "esb" else 0.0
+            for completed, page in enumerate(page_order, start=1):
+                start = page * OTA_PAGE_SIZE
+                data = firmware.payload[start : start + OTA_PAGE_SIZE]
+                sequence, skipped, chunk_interval = ota_send_page(
+                    handle, sequence, page, data, chunk_interval
+                )
+                percent = int(completed * 100 / len(page_order))
+                action = "verified unchanged" if skipped else "committed"
+                out(
+                    f"OTA {transport.upper()}: "
+                    f"{action} flash page {page} "
+                    f"({completed}/{len(page_order)}, {percent}%)"
+                )
+
+            sequence += 1
+            reply = ota_request(
+                handle,
+                sequence,
+                OTA_CMD_FINALIZE,
+                struct.pack("<I", OTA_ENTER_TOKEN),
+            )
+            if reply.phase != OTA_PHASE_READY:
+                raise ToolError(f"ERROR: OTA finalized in unexpected phase {reply.phase}")
+            sequence += 1
+            ota_reset_runtime(handle, sequence, OTA_CMD_ACTIVATE)
+        except (ToolError, KeyboardInterrupt):
+            ota_exit_if_untouched(handle, sequence)
+            raise
+
+    returned_transport = ota_wait_for_application(args.serial, transport, verbose=args.verbose)
+    out(
+        f"OTA update complete. Controller {args.serial} returned over {returned_transport.upper()}."
+    )
+    return 0
 
 
 def cmd_update(args: argparse.Namespace) -> int:
@@ -1982,6 +2636,27 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("update", parents=[common])
     p.add_argument("--serial", required=True)
     p.set_defaults(func=cmd_update)
+
+    p = sub.add_parser("ota", parents=[common])
+    p.add_argument("--serial", required=True)
+    p.add_argument("--firmware", required=True)
+    p.add_argument(
+        "--transport",
+        choices=("usb", "esb"),
+        help="select a link (default prefers USB). ESB requires puck firmware 6A3BFE78 or newer",
+    )
+    p.set_defaults(func=cmd_ota)
+
+    p = sub.add_parser("ota-probe", parents=[common])
+    p.add_argument("--serial", required=True)
+    p.add_argument(
+        "--transport",
+        choices=("usb", "esb"),
+        help="select a link (default prefers USB). ESB requires puck firmware 6A3BFE78 or newer",
+    )
+    p.add_argument("--requests", type=int, default=20)
+    p.add_argument("--interval", type=float, default=0.05)
+    p.set_defaults(func=cmd_ota_probe)
 
     p = sub.add_parser("info", parents=[common])
     p.add_argument("--serial")

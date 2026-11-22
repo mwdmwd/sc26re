@@ -7,14 +7,16 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/iterable_sections.h>
 #include <zephyr/usb/class/usbd_hid.h>
 #include <zephyr/usb/usbd.h>
-
-#include <hal/nrf_power.h>
 
 #include "controller.h"
 #include "haptics.h"
 #include "lizard.h"
+#if CONFIG_SC26RE_OTA
+#include "ota.h"
+#endif
 #include "power.h"
 #include "sdl/controller_structs.h"
 #include "triton_state_report.h"
@@ -63,7 +65,7 @@ struct usb_input_queue_entry
 };
 
 static const struct device *hid_dev;
-static uint8_t input_sequence;
+static atomic_t input_sequence;
 static uint8_t feature_response[VALVE_FEATURE_REPORT_SIZE];
 K_MSGQ_DEFINE(input_queue, sizeof(struct usb_input_queue_entry), USB_INPUT_QUEUE_DEPTH, 1);
 static struct k_spinlock input_queue_lock;
@@ -84,18 +86,11 @@ static void usb_unplug_poweroff_work_handler(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(usb_input_retry_work, usb_input_retry_work_handler);
 static K_WORK_DELAYABLE_DEFINE(usb_unplug_poweroff_work, usb_unplug_poweroff_work_handler);
 
-static bool usb_vbus_present(void)
-{
-#if NRF_POWER_HAS_USBREG
-	return nrf_power_usbregstatus_vbusdet_get(NRF_POWER);
-#else
-	return false;
-#endif
-}
-
 bool transport_usb_attached(void)
 {
-	return usb_vbus_present() || atomic_get(&usb_attached) != 0 || atomic_get(&usb_configured) != 0;
+	return power_usb_vbus_present() ||
+	       atomic_get(&usb_attached) != 0 ||
+	       atomic_get(&usb_configured) != 0;
 }
 
 bool transport_usb_configured(void)
@@ -181,7 +176,7 @@ static void usb_retry_input_later(int err)
 	(void)k_work_reschedule(&usb_input_retry_work, K_MSEC(USB_INPUT_RETRY_DELAY_MS));
 }
 
-static int usb_queue_input_report(uint8_t report_id, const uint8_t *data, size_t len)
+static int usb_queue_input_report(uint8_t report_id, const uint8_t *data, size_t len, bool release)
 {
 	struct usb_input_queue_entry entry = {
 		.data = { report_id },
@@ -201,6 +196,16 @@ static int usb_queue_input_report(uint8_t report_id, const uint8_t *data, size_t
 	memcpy(&entry.data[1], data, len);
 
 	key = k_spin_lock(&input_queue_lock);
+#if CONFIG_SC26RE_OTA
+	/* A producer may have selected USB just before OTA suppressed input. */
+	if(!release && (lizard_ota_handoff_pending() || transport_usb_ota_radio_armed()))
+	{
+		k_spin_unlock(&input_queue_lock, key);
+		return -ENOTCONN;
+	}
+#else
+	ARG_UNUSED(release);
+#endif
 	err = k_msgq_put(&input_queue, &entry, K_NO_WAIT);
 	k_spin_unlock(&input_queue_lock, key);
 	if(err)
@@ -213,6 +218,85 @@ static int usb_queue_input_report(uint8_t report_id, const uint8_t *data, size_t
 	/* The report is durable once it has entered input_queue. */
 	return 0;
 }
+
+static int usb_queue_controller_state(const struct controller_report *report, bool release)
+{
+	uint8_t body[VALVE_INPUT_42_SIZE];
+
+	triton_state_report_pack_body(body, sizeof(body), (uint8_t)atomic_inc(&input_sequence), report,
+	                              triton_state_report_timestamp_us());
+	return usb_queue_input_report(ID_TRITON_CONTROLLER_STATE, body, sizeof(body), release);
+}
+
+#if CONFIG_SC26RE_OTA
+static atomic_t usb_session;
+
+uint32_t transport_usb_ota_session(void)
+{
+	return (uint32_t)atomic_get(&usb_session);
+}
+
+int transport_usb_release_inputs(void)
+{
+	static const struct controller_report neutral;
+	static const uint8_t mouse_release[5];
+	static const uint8_t keyboard_release[8];
+	int err;
+
+	usb_input_queue_reset();
+	err = usb_queue_controller_state(&neutral, true);
+	if(err)
+	{
+		return err;
+	}
+	err = usb_queue_input_report(0x40, mouse_release, sizeof(mouse_release), true);
+	if(err)
+	{
+		return err;
+	}
+	return usb_queue_input_report(0x41, keyboard_release, sizeof(keyboard_release), true);
+}
+
+uint8_t transport_usb_ota_out_ep(void)
+{
+	if(hid_dev == NULL)
+	{
+		return 0;
+	}
+
+	STRUCT_SECTION_FOREACH_ALTERNATE(usbd_class_fs, usbd_class_node, c_nd)
+	{
+		if(c_nd->c_data == NULL || c_nd->c_data->priv != hid_dev)
+		{
+			continue;
+		}
+		uint32_t out_mask = c_nd->ep_active & 0xffu;
+		if(out_mask == 0u)
+		{
+			out_mask = c_nd->ep_assigned & 0xffu;
+		}
+		for(uint8_t ep = 1; ep <= 7; ++ep)
+		{
+			if((out_mask & BIT(ep)) != 0u)
+			{
+				return ep;
+			}
+		}
+	}
+	return 0;
+}
+
+bool transport_usb_input_idle(void)
+{
+	k_spinlock_key_t key;
+	bool idle;
+
+	key = k_spin_lock(&input_queue_lock);
+	idle = !input_transfer_active && k_msgq_num_used_get(&input_queue) == 0;
+	k_spin_unlock(&input_queue_lock, key);
+	return idle;
+}
+#endif
 
 static void usb_cancel_unplug_poweroff(void)
 {
@@ -263,6 +347,14 @@ static void usb_msg_cb(struct usbd_context *const usbd_ctx, const struct usbd_ms
 	bool was_attached = transport_usb_attached();
 	int err;
 
+#if CONFIG_SC26RE_OTA
+	if(msg->type == USBD_MSG_CONFIGURATION ||
+	   msg->type == USBD_MSG_RESET ||
+	   msg->type == USBD_MSG_VBUS_REMOVED)
+	{
+		atomic_inc(&usb_session);
+	}
+#endif
 	switch(msg->type)
 	{
 		case USBD_MSG_VBUS_READY:
@@ -550,7 +642,7 @@ int transport_usb_init(void)
 	{
 		return err;
 	}
-	if(usb_vbus_present())
+	if(power_usb_vbus_present())
 	{
 		atomic_set(&usb_attached, 1);
 	}
@@ -570,16 +662,12 @@ int transport_usb_init(void)
 
 int transport_usb_send(const struct controller_report *report)
 {
-	uint8_t body[VALVE_INPUT_42_SIZE];
-
 	if(!usb_ready())
 	{
 		return -ENOTCONN;
 	}
 
-	triton_state_report_pack_body(body, sizeof(body), input_sequence++, report,
-	                              triton_state_report_timestamp_us());
-	return usb_queue_input_report(ID_TRITON_CONTROLLER_STATE, body, sizeof(body));
+	return usb_queue_controller_state(report, false);
 }
 
 int transport_usb_send_battery_status(const struct controller_battery_report *report)
@@ -603,10 +691,10 @@ int transport_usb_send_battery_status(const struct controller_battery_report *re
 	sys_put_le16(report->input_current_ma, &body[10]);
 	sys_put_le16(report->temperature_mc, &body[12]);
 
-	return usb_queue_input_report(ID_TRITON_BATTERY_STATUS, body, sizeof(body));
+	return usb_queue_input_report(ID_TRITON_BATTERY_STATUS, body, sizeof(body), false);
 }
 
 int transport_usb_send_input_report(uint8_t report_id, const uint8_t *data, size_t len)
 {
-	return usb_queue_input_report(report_id, data, len);
+	return usb_queue_input_report(report_id, data, len, false);
 }

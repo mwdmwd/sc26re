@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import argparse
 import datetime
-from pathlib import Path
 import struct
 import zlib
+from pathlib import Path
 
-MAGICS = {
-    0xD2D86467: "IBEX (controller)",
-    0x2E795631: "PROTEUS (puck)",
+from scripts.firmware_format import CLASS_MAGIC
+
+BOARD_NAMES = {
+    CLASS_MAGIC["ibex"]: "IBEX (controller)",
+    CLASS_MAGIC["proteus"]: "PROTEUS (puck)",
+    CLASS_MAGIC["microbit"]: "BBC micro:bit v2",
 }
 
 
@@ -23,7 +26,7 @@ def parse_one(path: Path, extract: bool):
 
     actual_crc = zlib.crc32(payload) & 0xffffffff
     print(f"== {path.name} ==")
-    print(f"type:        {MAGICS.get(magic, 'unknown!')}")
+    print(f"type:        {BOARD_NAMES.get(magic, 'unknown!')}")
     print(f"magic:       {magic:#10x}")
     print(f"file size:   {len(b):#x}")
     print(f"payload len: {payload_len:#x}")

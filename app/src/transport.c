@@ -6,6 +6,10 @@
 #include <zephyr/toolchain.h>
 
 #include "controller.h"
+#if CONFIG_SC26RE_OTA
+#include "lizard.h"
+#include "ota.h"
+#endif
 
 LOG_MODULE_REGISTER(transport);
 
@@ -195,7 +199,9 @@ bool transport_usb_radio_allowed(void)
 
 static bool transport_usb_reports_suppressed(void)
 {
-	return atomic_get(&usb_radio_mode) == TRANSPORT_USB_RADIO_DIAGNOSTIC;
+	enum transport_usb_radio_mode mode = atomic_get(&usb_radio_mode);
+
+	return mode == TRANSPORT_USB_RADIO_DIAGNOSTIC || mode == TRANSPORT_USB_RADIO_OTA;
 }
 
 static bool transport_usb_radio_mode_valid(enum transport_usb_radio_mode mode)
@@ -217,23 +223,19 @@ const char *transport_usb_radio_mode_name(void)
 			return "vbus-charge";
 		case TRANSPORT_USB_RADIO_DIAGNOSTIC:
 			return "diagnostic";
+		case TRANSPORT_USB_RADIO_OTA:
+			return "ota";
 		default:
 			return "unknown";
 	}
 }
 
-int transport_set_usb_radio_mode(enum transport_usb_radio_mode mode)
+static int set_usb_radio_mode_locked(enum transport_usb_radio_mode mode)
 {
 	enum transport_usb_radio_mode old_mode;
 	bool was_allowed;
 	int err = 0;
 
-	if(!transport_usb_radio_mode_valid(mode))
-	{
-		return -EINVAL;
-	}
-
-	k_mutex_lock(&radio_lifecycle_mutex, K_FOREVER);
 	if(mode == TRANSPORT_USB_RADIO_VBUS_CHARGE && transport_usb_configured())
 	{
 		mode = TRANSPORT_USB_RADIO_OFF;
@@ -244,20 +246,21 @@ int transport_set_usb_radio_mode(enum transport_usb_radio_mode mode)
 
 	if(old_mode == mode)
 	{
-		goto out;
+		return 0;
 	}
 
 	atomic_set(&usb_radio_mode, mode);
 	if(!transport_usb_attached())
 	{
-		goto out;
+		return 0;
 	}
 
 	if(transport_usb_radio_allowed())
 	{
-		if(atomic_get(&usb_radio_mode) == TRANSPORT_USB_RADIO_DIAGNOSTIC)
+		if(transport_usb_reports_suppressed())
 		{
-			LOG_WRN("USB radio diagnostic mode enabled; USB HID reports suppressed");
+			LOG_WRN("USB radio mode %s enabled; USB HID reports suppressed",
+			        transport_usb_radio_mode_name());
 		}
 		else if(atomic_get(&usb_radio_mode) == TRANSPORT_USB_RADIO_VBUS_CHARGE)
 		{
@@ -283,16 +286,59 @@ int transport_set_usb_radio_mode(enum transport_usb_radio_mode mode)
 		}
 	}
 
-out:
+	return err;
+}
+
+int transport_set_usb_radio_mode(enum transport_usb_radio_mode mode)
+{
+	if(!transport_usb_radio_mode_valid(mode))
+	{
+		return -EINVAL;
+	}
+	k_mutex_lock(&radio_lifecycle_mutex, K_FOREVER);
+	int err = set_usb_radio_mode_locked(mode);
 	k_mutex_unlock(&radio_lifecycle_mutex);
 	return err;
 }
+
+#if CONFIG_SC26RE_OTA && CONFIG_IBEX_USB_HID
+bool transport_usb_ota_radio_armed(void)
+{
+	return atomic_get(&usb_radio_mode) == TRANSPORT_USB_RADIO_OTA;
+}
+
+int transport_usb_set_ota_radio(bool arm)
+{
+	int err = 0;
+	enum transport_usb_radio_mode from = arm ? TRANSPORT_USB_RADIO_OFF : TRANSPORT_USB_RADIO_OTA;
+
+	k_mutex_lock(&radio_lifecycle_mutex, K_FOREVER);
+	if(atomic_get(&usb_radio_mode) == from)
+	{
+		err = set_usb_radio_mode_locked(arm ? TRANSPORT_USB_RADIO_OTA : TRANSPORT_USB_RADIO_OFF);
+		if(!err && arm && transport_usb_configured())
+		{
+			err = transport_usb_release_inputs();
+			if(err)
+			{
+				(void)set_usb_radio_mode_locked(TRANSPORT_USB_RADIO_OFF);
+			}
+		}
+		if(!arm || err)
+		{
+			lizard_transport_reset();
+		}
+	}
+	k_mutex_unlock(&radio_lifecycle_mutex);
+	return err;
+}
+#endif
 
 void transport_enter_usb_mode(void)
 {
 	k_mutex_lock(&radio_lifecycle_mutex, K_FOREVER);
 
-	if(atomic_get(&usb_radio_mode) == TRANSPORT_USB_RADIO_DIAGNOSTIC)
+	if(transport_usb_reports_suppressed())
 	{
 		k_mutex_unlock(&radio_lifecycle_mutex);
 		return;

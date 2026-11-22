@@ -11,6 +11,9 @@
 #include "esb_backend.h"
 #include "haptics.h"
 #include "lizard.h"
+#if CONFIG_SC26RE_OTA
+#include "ota.h"
+#endif
 #include "sdl/controller_constants.h"
 #include "sdl/controller_structs.h"
 #include "triton_state_report.h"
@@ -1253,6 +1256,43 @@ fail:
 	atomic_clear(&session_connected);
 	return err;
 }
+
+#if CONFIG_SC26RE_OTA
+uint32_t transport_esb_ota_session(void)
+{
+	return (uint32_t)atomic_get(&session_generation);
+}
+
+int transport_esb_ota_snapshot(struct ota_handoff *handoff)
+{
+	struct valve_esb_backend_debug debug;
+	k_spinlock_key_t key;
+	int err;
+
+	if(handoff == NULL)
+	{
+		return -EINVAL;
+	}
+	if(atomic_get(&esb_started) == 0 ||
+	   atomic_get(&session_connected) == 0 ||
+	   atomic_get(&bond_change_pending) != 0)
+	{
+		return -ENOTCONN;
+	}
+	err = valve_esb_backend_get_debug(&debug);
+	if(err)
+	{
+		return err;
+	}
+	memcpy(handoff->esb_base, debug.base, sizeof(handoff->esb_base));
+	handoff->esb_prefix = debug.prefix;
+	handoff->esb_channel = debug.channel;
+	key = k_spin_lock(&channel_map_lock);
+	memcpy(handoff->esb_channel_map, channel_map, sizeof(handoff->esb_channel_map));
+	k_spin_unlock(&channel_map_lock, key);
+	return 0;
+}
+#endif
 
 void transport_esb_deactivate(void)
 {

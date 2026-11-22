@@ -305,6 +305,25 @@ static void send_release_reports(void)
 	}
 }
 
+#if CONFIG_SC26RE_OTA
+static atomic_t ota_handoff_pending;
+
+void lizard_set_ota_handoff(bool active)
+{
+	k_mutex_lock(&lizard_mutex, K_FOREVER);
+	atomic_set(&ota_handoff_pending, active);
+	keyboard_report_valid = false;
+	mouse_idle = false;
+	k_mutex_unlock(&lizard_mutex);
+	hardware_signal_input_changed();
+}
+
+bool lizard_ota_handoff_pending(void)
+{
+	return atomic_get(&ota_handoff_pending) != 0;
+}
+#endif
+
 static void schedule_steam_watchdog(void)
 {
 	if(steam_watchdog_enabled)
@@ -472,7 +491,7 @@ void lizard_update(const struct controller_report *report)
 		reset_trackpad(&trackpads[1]);
 	}
 	(void)send_pending_release_reports_locked();
-	if(!lizard_mode || !mappings_loaded)
+	if(lizard_ota_handoff_pending() || !lizard_mode || !mappings_loaded)
 	{
 		k_mutex_unlock(&lizard_mutex);
 		return;

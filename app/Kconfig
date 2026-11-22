@@ -9,7 +9,7 @@ config IBEX_BUILD_TIMESTAMP
 	default 0xf0550000
 	help
 	  Value exposed through the build_timestamp numeric attribute and used in
-	  the packaged Ibex firmware filename. Makefile builds default this to
+	  the packaged firmware filename. Makefile builds default this to
 	  0xf0550000 plus the repository build number.
 
 config IBEX_FIRMWARE_IDENTITY
@@ -91,6 +91,15 @@ config IBEX_ESB
 	help
 	  Include the ESB transport for Valve HID support over Enhanced ShockBurst.
 	  Also known as "puck support".
+
+config SC26RE_OTA
+	bool "SRAM-resident self-update over USB / ESB"
+	default n
+	depends on SOC_NRF52833 && IBEX_ESB
+	depends on BOARD_BBC_MICROBIT_V2 || BOARD_STEAM_CONTROLLER_IBEX
+	help
+		Enable updating the firmware over ESB or USB HID without using the
+		Valve bootloader.
 
 config IBEX_ACCELEROMETER
 	bool "Include accelerometer data when accel0 is available"

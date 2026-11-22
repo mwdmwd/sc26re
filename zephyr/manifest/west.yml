@@ -34,6 +34,10 @@ manifest:
     remote: zephyrproject
     revision: dc575a2ddcc8cb16275d24c42a52eaf79ebe2231
     path: modules/crypto/tf-psa-crypto
+  - name: tinycrypt
+    remote: zephyrproject
+    revision: 1012a3ebee18c15ede5efc8332ee2fc37817670f
+    path: modules/crypto/tinycrypt
 
   self:
     path: manifest

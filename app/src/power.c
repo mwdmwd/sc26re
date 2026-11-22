@@ -176,6 +176,15 @@ void power_boot_gpio_latches(uint32_t latches[2])
 	latches[1] = boot_gpio_latches[1];
 }
 
+bool power_usb_vbus_present(void)
+{
+#if NRF_POWER_HAS_USBREG
+	return nrf_power_usbregstatus_vbusdet_get(NRF_POWER);
+#else
+	return false;
+#endif
+}
+
 int power_reboot_normal(void)
 {
 	sys_reboot(SYS_REBOOT_COLD);

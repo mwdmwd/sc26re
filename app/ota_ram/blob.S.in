@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+	.section .rodata.ota_ram_blob,"a",%progbits
+	.balign 4
+	.global ota_ram_blob_start
+	.global ota_ram_blob_end
+	.type ota_ram_blob_start, %object
+ota_ram_blob_start:
+	.incbin "@OTA_RAM_BIN@"
+ota_ram_blob_end:
+	.size ota_ram_blob_start, ota_ram_blob_end - ota_ram_blob_start
+	/* Identifies OTA-capable destinations inside the CRC-covered .fw payload. */
+	.asciz "SC26RE-OTA-v1"

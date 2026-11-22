@@ -73,7 +73,9 @@ Build the Ibex target:
 make app-ibex
 ```
 
-The Ibex package output is a `.fw` container with the header expected by the bootloader. The application itself is linked at `0x08000`.
+Both builds produce board-specific `.fw` containers for the OTA updater.
+Ibex links at `0x08000` and also supports the Valve bootloader.
+The micro:bit links at `0x00000` and also produces a `.hex` for SWD/DAPLink.
 
 Direct `west` builds are also possible:
 
@@ -82,12 +84,12 @@ cd zephyr
 ZEPHYR_SDK_INSTALL_DIR=../sdk/zephyr-sdk-1.0.1 \
   west build -p auto -b bbc_microbit_v2 ../app \
   -d build-app-microbit -- \
-  -DEXTRA_CONF_FILE="ble.conf;esb.conf"
+  -DEXTRA_CONF_FILE="ble.conf;esb.conf;ota.conf"
 
 ZEPHYR_SDK_INSTALL_DIR=../sdk/zephyr-sdk-1.0.1 \
   west build -p auto -b steam_controller_ibex/nrf52833 \
   ../app -d build-app-ibex -- -DBOARD_ROOT=../app \
-  -DEXTRA_CONF_FILE="ble.conf;esb.conf"
+  -DEXTRA_CONF_FILE="ble.conf;esb.conf;ota.conf"
 ```
 
 ## Flashing Ibex
@@ -121,7 +123,15 @@ from the shell.
 
 `flash.py update` can preserve the CFW settings partition during normal CFW-to-CFW updates by saving the raw Zephyr NVS area before entering the bootloader and restoring it afterward. Starting from the bootloader directly cannot do that.
 
+### OTA updates
+
+Ibex can install firmware updates over USB HID or a paired ESB puck.
+When updating wirelessly, release both buttons, then hold View + Menu on Ibex or A+B on the micro:bit for two seconds.
+The benefit of using the OTA updater instead of the official bootloader even over USB is that it leaves the CFW settings partition intact.
+
 ## Flash layout
+
+### Ibex
 
 Valve's bootloader at:
 
@@ -155,7 +165,13 @@ The stock firmware storage area is left alone:
 
 The CFW accesses the stock firmware storage only through a dedicated read-only parser when importing factory calibration. It does not mount that partition through Zephyr's repair-capable NVS implementation. The current layout is chosen so switching firmware preserves the original firmware's state.
 
-Valve's bootloader erases `0x08000-0x7cfff` at the start of an update, which covers the CFW settings storage at `0x78000-0x7bfff`. So OFW storage should survive CFW/OFW switches, while preserving CFW settings requires support from the host `flash.py` tool.
+Valve's bootloader erases `0x08000-0x7cfff` at the start of an update, which covers the CFW settings storage at `0x78000-0x7bfff`. So OFW storage should survive CFW/OFW switches, while preserving CFW settings requires support from the host `flash.py` tool, or using the OTA updater instead.
+
+### BBC micro:bit v2
+
+The application occupies `0x00000-0x79fff`, and its settings partition occupies `0x7a000-0x7ffff`.
+The micro:bit `.fw` uses a 32-byte transfer header with a micro:bit board ID.
+For initial installation and recovery, use the ordinary `.hex` and SWD/DAPLink.
 
 ## Shell
 

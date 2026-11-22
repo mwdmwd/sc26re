@@ -97,16 +97,21 @@ APP_FORMAT_SOURCES = $(shell find "$(ZEPHYR_APP)" -type f \
 	\( -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.hh' -o -name '*.hpp' \) \
 	! -path "$(ZEPHYR_APP)/src/sdl/*" | sort)
 IBEX_APP_BUILD_DIR := $(ZEPHYR_WORKSPACE)/$(ZEPHYR_APP_BUILD_PREFIX)-ibex/zephyr
-MICROBIT_APP_HEX := $(ZEPHYR_WORKSPACE)/$(ZEPHYR_APP_BUILD_PREFIX)-microbit/zephyr/zephyr.hex
+MICROBIT_APP_BUILD_DIR := $(ZEPHYR_WORKSPACE)/$(ZEPHYR_APP_BUILD_PREFIX)-microbit/zephyr
+MICROBIT_APP_HEX := $(MICROBIT_APP_BUILD_DIR)/zephyr.hex
 SC26RE_BUILD_ID ?= $(shell sh scripts/sc26re-build-timestamp.sh)
 SC26RE_BUILD_CONF := $(ZEPHYR_WORKSPACE)/sc26re-build.conf
 IBEX_CUSTOM_FW := $(IBEX_APP_BUILD_DIR)/IBEX_CUSTOM_$(SC26RE_BUILD_ID).fw
-MICROBIT_CONF_FILES := ble.conf;esb.conf;$(SC26RE_BUILD_CONF)
-IBEX_CONF_FILES := $(if $(filter 1 yes true,$(BLE)),ble.conf;esb.conf,esb.conf)
-IBEX_CONF_FILES := $(if $(filter 1 yes true,$(CDC_DIAG)),$(IBEX_CONF_FILES);ibex-cdc-diag.conf,$(IBEX_CONF_FILES))
+MICROBIT_CUSTOM_FW := $(MICROBIT_APP_BUILD_DIR)/MICROBIT_CUSTOM_$(SC26RE_BUILD_ID).fw
+MICROBIT_CONF_FILES := ble.conf;esb.conf;ota.conf;$(SC26RE_BUILD_CONF)
+IBEX_CONF_FILES := $(if $(filter 1 yes true,$(BLE)),ble.conf;)esb.conf;ota.conf
+ifneq ($(filter 1 yes true,$(CDC_DIAG)),)
+IBEX_CONF_FILES := $(IBEX_CONF_FILES);ibex-cdc-diag.conf
+endif
 IBEX_CONF_FILES := $(IBEX_CONF_FILES);$(SC26RE_BUILD_CONF)
 IBEX_BL_PORT ?=
 IBEX_SERIAL ?=
+MICROBIT_SERIAL ?=
 
 ifeq ($(.DEFAULT_GOAL),)
 .DEFAULT_GOAL := all
@@ -449,11 +454,22 @@ app-microbit-flash: app-microbit
 	$(OPENOCD) -f "$(OPENOCD_INTERFACE)" -f "$(OPENOCD_TARGET)" \
 		-c 'init; program $(MICROBIT_APP_HEX) verify reset exit'
 
+.PHONY: app-microbit-ota
+app-microbit-ota: app-microbit
+	@test -n "$(MICROBIT_SERIAL)" || { echo 'set MICROBIT_SERIAL=<controller serial>' >&2; exit 2; }
+	./flash.py ota --serial "$(MICROBIT_SERIAL)" \
+		--firmware "$(MICROBIT_CUSTOM_FW)"
+
 .PHONY: app-ibex
 app-ibex: zephyr-workspace zephyr-sdk-arm sc26re-build-conf
 	cd "$(ZEPHYR_WORKSPACE)" && $(ZEPHYR_BUILD_ENV) $(WEST) build -p "$(call zephyr-pristine,$(ZEPHYR_APP_BUILD_PREFIX)-ibex)" \
 		-b steam_controller_ibex/nrf52833 "$(ZEPHYR_APP)" -d "$(ZEPHYR_APP_BUILD_PREFIX)-ibex" \
 		-- -DBOARD_ROOT="$(ZEPHYR_APP)" -DEXTRA_CONF_FILE="$(IBEX_CONF_FILES)"
+
+.PHONY: app-ibex-ota
+app-ibex-ota: app-ibex
+	@test -n "$(IBEX_SERIAL)" || { echo 'set IBEX_SERIAL=<controller serial>' >&2; exit 2; }
+	./flash.py ota --serial "$(IBEX_SERIAL)" --firmware "$(IBEX_CUSTOM_FW)"
 
 .PHONY: sc26re-build-conf
 sc26re-build-conf:
@@ -491,7 +507,9 @@ help:
 		'App targets:' \
 		'make app-microbit                   build controller app for BBC micro:bit v2' \
 		'make app-microbit-flash             build, flash, verify, and run the micro:bit app' \
+		'make app-microbit-ota               flash it over ESB (requires MICROBIT_SERIAL)' \
 		'make app-ibex                       build Ibex app' \
+		'make app-ibex-ota                   flash it over ESB/USB (requires IBEX_SERIAL)' \
 		'make app-ibex BLE=0                 build Ibex app without Bluetooth' \
 		'make app-ibex CDC_DIAG=1            build Ibex app with USB CDC only, no USB HID' \
 		'make app-ibex-flash IBEX_SERIAL=... build and flash a stock-runtime genuine Ibex' \
