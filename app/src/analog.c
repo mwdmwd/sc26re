@@ -28,7 +28,11 @@ LOG_MODULE_REGISTER(analog);
 #define TRIGGER_RANGE_MARGIN_PERCENT 15
 #define TRIGGER_CLICK_THRESHOLD_SETTING SETTING_TRIGGER_THRESHOLD_PERCENT
 #define TRIGGER_CLICK_RELEASE_HYSTERESIS_PERCENT 5
+/* Stock spaces PILOT_SENSE reads by 99 ticks at 32768 Hz. */
+#define PUCK_PILOT_SAMPLE_COUNT 3
+#define PUCK_PILOT_SAMPLE_INTERVAL_MS 3
 #define PUCK_PILOT_PRESENT_MIN_MV 2000
+#define PUCK_PILOT_PRESENT_MAX_MV 3300
 
 #if CONFIG_IBEX_BATTERY
 #define BATTERY_METER_NODE DT_NODELABEL(battery_meter)
@@ -41,7 +45,6 @@ enum analog_channel
 	ANALOG_STICK_LEFT_X,
 	ANALOG_STICK_LEFT_Y,
 	ANALOG_STICK_RIGHT_X,
-	ANALOG_PUCK_PILOT = ANALOG_STICK_RIGHT_X,
 	ANALOG_STICK_RIGHT_Y,
 	ANALOG_TRIGGER_LEFT,
 	ANALOG_TRIGGER_RIGHT,
@@ -56,6 +59,7 @@ static const struct adc_dt_spec analog_channels[] = {
 	ADC_DT_SPEC_GET_BY_NAME(ANALOG_NODE, trigger_right),
 };
 static const struct gpio_dt_spec analog_enable = GPIO_DT_SPEC_GET(ANALOG_NODE, enable_gpios);
+static const struct adc_dt_spec puck_pilot = ADC_DT_SPEC_GET_BY_NAME(ANALOG_NODE, puck_pilot);
 #if CONFIG_IBEX_BATTERY
 static const struct voltage_divider_dt_spec battery_meter =
     VOLTAGE_DIVIDER_DT_SPEC_GET(BATTERY_METER_NODE);
@@ -222,6 +226,13 @@ int analog_init(void)
 		}
 	}
 
+	err = adc_channel_setup_dt(&puck_pilot);
+	if(err)
+	{
+		LOG_ERR("puck pilot SAADC channel setup failed: %d", err);
+		return err;
+	}
+
 #if CONFIG_IBEX_BATTERY
 	err = adc_channel_setup_dt(&battery_meter.port);
 	if(err)
@@ -281,16 +292,14 @@ static int analog_inputs_put(void)
 
 int analog_puck_pilot_present(bool *present)
 {
-	const struct adc_dt_spec *channel = &analog_channels[ANALOG_PUCK_PILOT];
-	struct adc_sequence sequence = {
-		.channels = BIT(channel->channel_id),
-		.buffer_size = sizeof(int16_t),
-		.resolution = 12,
-	};
 	int16_t raw;
-	int32_t mv;
-	int disable_err;
-	int err;
+	const struct adc_sequence sequence = {
+		.channels = BIT(puck_pilot.channel_id),
+		.buffer = &raw,
+		.buffer_size = sizeof(raw),
+		.resolution = puck_pilot.resolution,
+	};
+	int present_samples = 0;
 
 	if(present == NULL)
 	{
@@ -303,32 +312,34 @@ int analog_puck_pilot_present(bool *present)
 		return -ENODEV;
 	}
 
-	err = analog_inputs_take();
-	if(err)
+	for(int i = 0; i < PUCK_PILOT_SAMPLE_COUNT; ++i)
 	{
-		return err;
+		int32_t mv;
+		int err;
+
+		if(i != 0)
+		{
+			k_msleep(PUCK_PILOT_SAMPLE_INTERVAL_MS);
+		}
+		k_mutex_lock(&analog_lock, K_FOREVER);
+		err = adc_read_dt(&puck_pilot, &sequence);
+		k_mutex_unlock(&analog_lock);
+		if(err)
+		{
+			return err;
+		}
+
+		mv = raw;
+		err = adc_raw_to_millivolts_dt(&puck_pilot, &mv);
+		if(err)
+		{
+			return err;
+		}
+		present_samples += IN_RANGE(mv, PUCK_PILOT_PRESENT_MIN_MV, PUCK_PILOT_PRESENT_MAX_MV);
 	}
 
-	sequence.buffer = &raw;
-	err = adc_read(channel->dev, &sequence);
-	if(err)
-	{
-		goto out_disable;
-	}
-
-	mv = raw;
-	err = adc_raw_to_millivolts_dt(channel, &mv);
-	if(err)
-	{
-		goto out_disable;
-	}
-
-	*present = mv >= PUCK_PILOT_PRESENT_MIN_MV;
-	err = 0;
-
-out_disable:
-	disable_err = analog_inputs_put();
-	return err ? err : disable_err;
+	*present = present_samples > PUCK_PILOT_SAMPLE_COUNT / 2;
+	return 0;
 }
 
 int analog_battery_voltage_samples_mv(uint16_t *samples, size_t sample_count)

@@ -5,7 +5,7 @@
 #include <nordic/nrf52833_qiaa.dtsi>
 #include "steam_controller_ibex_nrf52833-pinctrl.dtsi"
 #include <zephyr/dt-bindings/adc/adc.h>
-#include <zephyr/dt-bindings/adc/nrf-adc.h>
+#include <zephyr/dt-bindings/adc/nrf-saadc.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/dt-bindings/pwm/pwm.h>
 #include <zephyr/dt-bindings/sensor/lsm6dsv16x.h>
@@ -164,10 +164,12 @@
 		compatible = "valve,ibex-analog-inputs";
 		enable-gpios = <&gpio0 19 GPIO_ACTIVE_HIGH>;
 		io-channels = <&adc 0>, <&adc 1>, <&adc 2>,
-			      <&adc 3>, <&adc 4>, <&adc 5>;
+		              <&adc 3>, <&adc 4>, <&adc 5>,
+		              <&adc 7>;
 		io-channel-names = "stick-left-x", "stick-left-y",
-				   "stick-right-x", "stick-right-y",
-				   "trigger-left", "trigger-right";
+		                   "stick-right-x", "stick-right-y",
+		                   "trigger-left", "trigger-right",
+		                   "puck-pilot";
 	};
 
 	battery_meter: battery_meter {
@@ -296,6 +298,16 @@
 		zephyr,reference = "ADC_REF_INTERNAL";
 		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 40)>;
 		zephyr,input-positive = <NRF_SAADC_AIN3>;
+		zephyr,vref-mv = <600>;
+		zephyr,resolution = <12>;
+	};
+
+	channel@7 {
+		reg = <7>;
+		zephyr,gain = "ADC_GAIN_1_6";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,input-positive = <NRF_SAADC_AIN2>;
 		zephyr,vref-mv = <600>;
 		zephyr,resolution = <12>;
 	};
