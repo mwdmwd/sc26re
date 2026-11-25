@@ -493,14 +493,6 @@ static ssize_t build_feature_response(enum valve_feature_link link, const uint8_
 				{
 					cursor += setting_len;
 				}
-				else
-				{
-					*cursor++ = 0;
-				}
-			}
-			else
-			{
-				*cursor++ = 0;
 			}
 			break;
 		case VALVE_FEATURE_GET_SETTINGS_VALUES:

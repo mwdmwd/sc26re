@@ -617,9 +617,7 @@ def read_feature_setting(
     handle: Any, report_id: int, path: str, *, timeout: float = 0.5
 ) -> bytes | None:
     payload = hid_exchange(handle, report_id, 0xED, feature_path_payload(path), timeout=timeout)
-    if payload == b"\x00":
-        return None
-    return payload
+    return payload or None
 
 
 def stage_feature_setting(handle: Any, report_id: int, path: str, value: bytes) -> None:
@@ -653,7 +651,8 @@ def cfw_nvs_read_info(handle: Any, report_id: int) -> tuple[int, int] | None:
     payload = read_feature_setting(
         handle, report_id, CFW_NVS_INFO_PATH, timeout=CFW_NVS_READ_TIMEOUT_SECONDS
     )
-    if payload is None:
+    # Older CFW used a single zero byte for a missing NVS setting.
+    if payload is None or payload == b"\x00":
         return None
     if len(payload) != 8:
         raise ToolError(f"ERROR: Malformed CFW NVS info response: {payload.hex()}")
@@ -672,7 +671,7 @@ def cfw_nvs_read_chunk(handle: Any, report_id: int, path: str, offset: int) -> b
             chunk = read_feature_setting(
                 handle, report_id, path, timeout=CFW_NVS_READ_TIMEOUT_SECONDS
             )
-            if chunk is None:
+            if chunk is None or chunk == b"\x00":
                 raise ToolError(f"ERROR: CFW NVS read failed at offset 0x{offset:04x}")
             return chunk
         except ToolError as exc:

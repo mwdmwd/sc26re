@@ -801,12 +801,17 @@ class UpdateBackupTests(unittest.TestCase):
 
     def test_only_the_unsupported_info_reply_skips_backup(self) -> None:
         with mock.patch.object(
-            flash, "hid_exchange", side_effect=[b"\x00", b"", flash.ToolError("I/O")]
+            flash, "hid_exchange", side_effect=[b"", b"\x00", b"\x01", flash.ToolError("I/O")]
         ):
+            self.assertIsNone(flash.cfw_nvs_read_info(None, 0))
             self.assertIsNone(flash.cfw_nvs_read_info(None, 0))
             for message in ("Malformed", "I/O"):
                 with self.assertRaisesRegex(flash.ToolError, message):
                     flash.cfw_nvs_read_info(None, 0)
+
+    def test_zero_valued_setting_has_one_byte(self) -> None:
+        with mock.patch.object(flash, "hid_exchange", return_value=b"\x00"):
+            self.assertEqual(flash.read_feature_setting(None, 0, "user/wireless_transport"), b"\x00")
 
     def test_failed_backup_stops_before_reboot(self) -> None:
         with (
