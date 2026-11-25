@@ -76,9 +76,10 @@ BUILD_ASSERT(ARRAY_SIZE(analog_channels) == ANALOG_CHANNEL_COUNT);
 static int16_t scale_stick_axis(int32_t sample, uint16_t min, uint16_t max, uint16_t center_min,
                                 uint16_t center_max)
 {
+	/* Steam's input test checks for the exact stock stick endpoints, -32767 and 32767. */
 	if(min == 0 && max == 0)
 	{
-		return CLAMP((sample - STICK_CENTER_MV) * 20, INT16_MIN, INT16_MAX);
+		return CLAMP((sample - STICK_CENTER_MV) * 20, -INT16_MAX, INT16_MAX);
 	}
 
 	if(sample < center_min)
@@ -90,9 +91,9 @@ static int16_t scale_stick_axis(int32_t sample, uint16_t min, uint16_t max, uint
 			return 0;
 		}
 		denom = MAX((denom * (100 - STICK_ENDPOINT_MARGIN_PERCENT)) / 100, 1);
-		int64_t val = ((int64_t)(sample - center_min) * 32768) / denom;
+		int64_t val = ((int64_t)(sample - center_min) * INT16_MAX) / denom;
 
-		return CLAMP(val, INT16_MIN, 0);
+		return CLAMP(val, -INT16_MAX, 0);
 	}
 	else if(sample > center_max)
 	{
@@ -103,7 +104,7 @@ static int16_t scale_stick_axis(int32_t sample, uint16_t min, uint16_t max, uint
 			return 0;
 		}
 		denom = MAX((denom * (100 - STICK_ENDPOINT_MARGIN_PERCENT)) / 100, 1);
-		int64_t val = ((int64_t)(sample - center_max) * 32767) / denom;
+		int64_t val = ((int64_t)(sample - center_max) * INT16_MAX) / denom;
 
 		return CLAMP(val, 0, INT16_MAX);
 	}
