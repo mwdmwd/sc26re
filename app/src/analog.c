@@ -22,7 +22,8 @@ LOG_MODULE_REGISTER(analog);
 #define ANALOG_SAMPLE_COUNT 4
 #define ANALOG_POWER_SETTLE_US 200
 #define STICK_CENTER_MV 1650
-#define STICK_ENDPOINT_MARGIN_PERCENT 2
+/* Stock reaches full scale at 90% of the calibrated travel in each direction. */
+#define STICK_ENDPOINT_MARGIN_PERCENT 10
 #define TRIGGER_FULL_SCALE_MV 1650
 #define TRIGGER_ENDPOINT_TRIM_PERCENT 2
 #define TRIGGER_RANGE_MARGIN_PERCENT 15
