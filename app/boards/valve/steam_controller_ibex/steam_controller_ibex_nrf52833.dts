@@ -21,7 +21,7 @@
 		button-y = &button_y;
 		button-qam = &button_qam;
 		button-right-stick = &button_right_stick;
-		button-view = &button_menu;
+		button-menu = &button_menu;
 		button-right-paddle1 = &button_right_paddle1;
 		button-right-paddle2 = &button_right_paddle2;
 		button-right-shoulder = &button_right_shoulder;
@@ -29,7 +29,7 @@
 		button-dpad-right = &button_dpad_right;
 		button-dpad-left = &button_dpad_left;
 		button-dpad-up = &button_dpad_up;
-		button-menu = &button_left_view;
+		button-view = &button_left_view;
 		button-left-stick = &button_left_stick;
 		button-steam = &button_steam;
 		button-left-paddle1 = &button_left_paddle1;
