@@ -16,5 +16,6 @@ enum valve_identity_serial
 };
 
 const char *valve_identity_serial(enum valve_identity_serial which);
+uint32_t valve_identity_hardware_id(uint32_t emulated_id);
 const char *valve_identity_board_id(void);
 void valve_identity_copy_serial(enum valve_identity_serial which, uint8_t *dest, size_t dest_size);

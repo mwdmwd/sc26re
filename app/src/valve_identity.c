@@ -19,6 +19,7 @@ static char board_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE + 1];
 static char synthetic_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE + 1];
 static const char *unit = VALVE_IDENTITY_SERIAL_PLACEHOLDER;
 static const char *board = VALVE_IDENTITY_SERIAL_PLACEHOLDER;
+static uint32_t hardware_id = UINT32_MAX;
 
 static bool valid_ofw_serial(const char *serial)
 {
@@ -36,12 +37,6 @@ static bool valid_ofw_serial(const char *serial)
 static const char *read_uicr_serial(size_t offset, char *buffer)
 {
 	const uint8_t *uicr = (const uint8_t *)VALVE_UICR_CUSTOM_BASE;
-	const uint32_t *magic = (const uint32_t *)VALVE_UICR_CUSTOM_BASE;
-
-	if(*magic != VALVE_UICR_MAGIC)
-	{
-		return VALVE_IDENTITY_SERIAL_PLACEHOLDER;
-	}
 
 	memcpy(buffer, &uicr[offset], VALVE_IDENTITY_SERIAL_TEXT_SIZE + 1);
 	if(!valid_ofw_serial(buffer))
@@ -101,8 +96,14 @@ static int valve_identity_init(void)
 {
 	if(IS_ENABLED(CONFIG_BOARD_STEAM_CONTROLLER_IBEX))
 	{
-		unit = read_uicr_serial(VALVE_UICR_UNIT_SERIAL_OFFSET, unit_serial);
-		board = read_uicr_serial(VALVE_UICR_BOARD_SERIAL_OFFSET, board_serial);
+		const uint32_t *customer = (const uint32_t *)VALVE_UICR_CUSTOM_BASE;
+
+		if(customer[0] == VALVE_UICR_MAGIC)
+		{
+			hardware_id = customer[1];
+			unit = read_uicr_serial(VALVE_UICR_UNIT_SERIAL_OFFSET, unit_serial);
+			board = read_uicr_serial(VALVE_UICR_BOARD_SERIAL_OFFSET, board_serial);
+		}
 	}
 	else
 	{
@@ -116,6 +117,11 @@ SYS_INIT(valve_identity_init, APPLICATION, 0);
 const char *valve_identity_serial(enum valve_identity_serial which)
 {
 	return which == VALVE_IDENTITY_BOARD_SERIAL ? board : unit;
+}
+
+uint32_t valve_identity_hardware_id(uint32_t emulated_id)
+{
+	return IS_ENABLED(CONFIG_BOARD_STEAM_CONTROLLER_IBEX) ? hardware_id : emulated_id;
 }
 
 const char *valve_identity_board_id(void)

@@ -26,10 +26,10 @@ LOG_MODULE_REGISTER(valve_feature);
 #define VALVE_PROTOCOL_BUILD_TIMESTAMP 0x6a3bfe74
 #define VALVE_PROTOCOL_BUILD_SHA "a371f66dd017"
 #define VALVE_BLE_CAPABILITIES 0x68d2f92e
-#define VALVE_BLE_HARDWARE_ID 0x49
+#define VALVE_EMULATED_BLE_HARDWARE_ID 0x49
 #define VALVE_USB_PRODUCT_ID 0x1302
 #define VALVE_USB_CAPABILITIES 0x4168BFFF
-#define VALVE_USB_HARDWARE_ID 0x45
+#define VALVE_EMULATED_USB_HARDWARE_ID 0x45
 #define VALVE_USB_UNIQUE_ID 0x12345678
 #define VALVE_FICR_DEVICEID_BASE 0x10000060u
 #define VALVE_STRING_ATTRIBUTE_SIZE 20
@@ -251,7 +251,8 @@ static void prepare_device_attributes(enum valve_feature_link link, uint8_t **cu
 			append_numeric_attr(cursor, 1, VALVE_USB_PRODUCT_ID);
 			append_numeric_attr(cursor, 2, VALVE_USB_CAPABILITIES);
 			append_numeric_attr(cursor, 4, CONFIG_IBEX_BUILD_TIMESTAMP);
-			append_numeric_attr(cursor, 9, VALVE_USB_HARDWARE_ID);
+			append_numeric_attr(cursor, 9,
+			                    valve_identity_hardware_id(VALVE_EMULATED_USB_HARDWARE_ID));
 			append_numeric_attr(cursor, 11, 100);
 			break;
 		case VALVE_FEATURE_LINK_BLE:
@@ -262,7 +263,8 @@ static void prepare_device_attributes(enum valve_feature_link link, uint8_t **cu
 			append_numeric_attr(cursor, 2, 0);
 			append_numeric_attr(cursor, 10, VALVE_BLE_CAPABILITIES);
 			append_numeric_attr(cursor, 4, VALVE_PROTOCOL_BUILD_TIMESTAMP);
-			append_numeric_attr(cursor, 9, VALVE_BLE_HARDWARE_ID);
+			append_numeric_attr(cursor, 9,
+			                    valve_identity_hardware_id(VALVE_EMULATED_BLE_HARDWARE_ID));
 			break;
 	}
 }
@@ -303,7 +305,7 @@ static void prepare_version_attribute(const uint8_t *request, size_t len, uint8_
 		*(*cursor)++ = 0;
 		sys_put_le32(VALVE_PROTOCOL_BUILD_TIMESTAMP, *cursor);
 		*cursor += sizeof(uint32_t);
-		sys_put_le32(VALVE_BLE_HARDWARE_ID, *cursor);
+		sys_put_le32(valve_identity_hardware_id(VALVE_EMULATED_BLE_HARDWARE_ID), *cursor);
 		*cursor += sizeof(uint32_t);
 		memset(*cursor, 0, 16);
 		memcpy(*cursor, VALVE_PROTOCOL_BUILD_SHA, MIN(strlen(VALVE_PROTOCOL_BUILD_SHA), 16));
