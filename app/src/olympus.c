@@ -195,9 +195,8 @@ static float pad_pressure_normalized(bool right, int16_t filtered_pressure)
 	{
 		return 0.0f;
 	}
-	return CLAMP(((float)filtered_pressure - (low + OLYMPUS_PRESSURE_CURVE_TRIM * range)) /
-	                 (OLYMPUS_PRESSURE_CURVE_SPAN * range),
-	             0.0f, 1.0f);
+	return ((float)filtered_pressure - (low + OLYMPUS_PRESSURE_CURVE_TRIM * range)) /
+	       (OLYMPUS_PRESSURE_CURVE_SPAN * range);
 }
 
 static bool pad_pressure_activation(bool right, float *activation)
@@ -603,6 +602,7 @@ static uint16_t scale_pad_pressure(bool right, float normalized)
 	float low;
 	float high;
 	float scale;
+	float pressure;
 
 	if(!pad_pressure_calibration(right, &low, &high, &scale))
 	{
@@ -610,9 +610,8 @@ static uint16_t scale_pad_pressure(bool right, float normalized)
 	}
 	ARG_UNUSED(low);
 	ARG_UNUSED(high);
-	return CLAMP(
-	    (int32_t)(normalized * (scale / OLYMPUS_PRESSURE_SCALE_REFERENCE) * OLYMPUS_PRESSURE_MAX),
-	    0, OLYMPUS_PRESSURE_MAX);
+	pressure = normalized * (scale / OLYMPUS_PRESSURE_SCALE_REFERENCE) * OLYMPUS_PRESSURE_MAX;
+	return (uint16_t)CLAMP(pressure, 0.0f, (float)OLYMPUS_PRESSURE_MAX);
 }
 
 static void decode_pad(struct olympus_pad_state *state, const int16_t *x_samples,
