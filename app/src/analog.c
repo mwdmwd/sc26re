@@ -9,6 +9,7 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/settings/settings.h>
 #include <zephyr/sys/util.h>
 
 #include "analog.h"
@@ -22,8 +23,7 @@ LOG_MODULE_REGISTER(analog);
 #define ANALOG_SAMPLE_COUNT 4
 #define ANALOG_POWER_SETTLE_US 200
 #define STICK_CENTER_MV 1650
-/* Stock reaches full scale at 90% of the calibrated travel in each direction. */
-#define STICK_ENDPOINT_MARGIN_PERCENT 10
+#define STICK_MARGIN_KEY "stick_margin"
 #define TRIGGER_FULL_SCALE_MV 1650
 #define TRIGGER_ENDPOINT_TRIM_PERCENT 2
 #define TRIGGER_RANGE_MARGIN_PERCENT 15
@@ -70,12 +70,61 @@ static const struct gpio_dt_spec battery_meter_enable =
 static bool trigger_left_click_latched;
 static bool trigger_right_click_latched;
 static bool analog_ready;
+static uint8_t stick_margin_percent = CONFIG_IBEX_STICK_MARGIN_PERCENT;
 K_MUTEX_DEFINE(analog_lock);
 
 BUILD_ASSERT(ARRAY_SIZE(analog_channels) == ANALOG_CHANNEL_COUNT);
 
+uint8_t analog_stick_margin_get(void)
+{
+	k_mutex_lock(&analog_lock, K_FOREVER);
+	uint8_t percent = stick_margin_percent;
+	k_mutex_unlock(&analog_lock);
+	return percent;
+}
+
+int analog_stick_margin_save(const uint8_t *percent)
+{
+	if(percent != NULL && *percent >= 100)
+	{
+		return -EINVAL;
+	}
+	if(!IS_ENABLED(CONFIG_SETTINGS))
+	{
+		return -ENOTSUP;
+	}
+
+	k_mutex_lock(&analog_lock, K_FOREVER);
+	int err = percent ? settings_save_one(STICK_MARGIN_KEY, percent, sizeof(*percent))
+	                  : settings_delete(STICK_MARGIN_KEY);
+	if(!err)
+	{
+		stick_margin_percent = percent ? *percent : CONFIG_IBEX_STICK_MARGIN_PERCENT;
+	}
+	k_mutex_unlock(&analog_lock);
+	return err;
+}
+
+static void load_stick_margin(void)
+{
+	uint8_t saved;
+
+	k_mutex_lock(&analog_lock, K_FOREVER);
+	ssize_t len = settings_load_one(STICK_MARGIN_KEY, &saved, sizeof(saved));
+	stick_margin_percent = CONFIG_IBEX_STICK_MARGIN_PERCENT;
+	if(len == sizeof(saved) && saved < 100)
+	{
+		stick_margin_percent = saved;
+	}
+	else if(len != 0 && len != -ENOENT)
+	{
+		LOG_WRN("Ignoring unreadable or invalid stick margin (length %d)", (int)len);
+	}
+	k_mutex_unlock(&analog_lock);
+}
+
 static int16_t scale_stick_axis(int32_t sample, uint16_t min, uint16_t max, uint16_t center_min,
-                                uint16_t center_max)
+                                uint16_t center_max, int32_t travel_percent)
 {
 	/* Steam's input test checks for the exact stock stick endpoints, -32767 and 32767. */
 	if(min == 0 && max == 0)
@@ -91,7 +140,7 @@ static int16_t scale_stick_axis(int32_t sample, uint16_t min, uint16_t max, uint
 		{
 			return 0;
 		}
-		denom = MAX((denom * (100 - STICK_ENDPOINT_MARGIN_PERCENT)) / 100, 1);
+		denom = MAX((denom * travel_percent) / 100, 1);
 		int64_t val = ((int64_t)(sample - center_min) * INT16_MAX) / denom;
 
 		return CLAMP(val, -INT16_MAX, 0);
@@ -104,7 +153,7 @@ static int16_t scale_stick_axis(int32_t sample, uint16_t min, uint16_t max, uint
 		{
 			return 0;
 		}
-		denom = MAX((denom * (100 - STICK_ENDPOINT_MARGIN_PERCENT)) / 100, 1);
+		denom = MAX((denom * travel_percent) / 100, 1);
 		int64_t val = ((int64_t)(sample - center_max) * INT16_MAX) / denom;
 
 		return CLAMP(val, 0, INT16_MAX);
@@ -188,6 +237,10 @@ int analog_init(void)
 {
 	int err;
 
+	if(IS_ENABLED(CONFIG_SETTINGS))
+	{
+		load_stick_margin();
+	}
 	if(!adc_is_ready_dt(&analog_channels[0]))
 	{
 		LOG_ERR("Ibex SAADC is not ready");
@@ -465,23 +518,24 @@ static int scan_report(struct controller_report *report)
 	}
 
 	struct analog_calibration_snapshot calibration;
+	int32_t travel_percent = 100 - stick_margin_percent;
 
 	calibration_analog_snapshot(&calibration);
 
 	report->stick_left_x = scale_stick_axis(
 	    averaged[ANALOG_STICK_LEFT_X], calibration.stick_left.x_min, calibration.stick_left.x_max,
-	    calibration.stick_left.x_center_min, calibration.stick_left.x_center_max);
+	    calibration.stick_left.x_center_min, calibration.stick_left.x_center_max, travel_percent);
 	report->stick_left_y = scale_stick_axis(
 	    averaged[ANALOG_STICK_LEFT_Y], calibration.stick_left.y_min, calibration.stick_left.y_max,
-	    calibration.stick_left.y_center_min, calibration.stick_left.y_center_max);
+	    calibration.stick_left.y_center_min, calibration.stick_left.y_center_max, travel_percent);
 	report->stick_right_x =
 	    scale_stick_axis(averaged[ANALOG_STICK_RIGHT_X], calibration.stick_right.x_min,
 	                     calibration.stick_right.x_max, calibration.stick_right.x_center_min,
-	                     calibration.stick_right.x_center_max);
+	                     calibration.stick_right.x_center_max, travel_percent);
 	report->stick_right_y =
 	    scale_stick_axis(averaged[ANALOG_STICK_RIGHT_Y], calibration.stick_right.y_min,
 	                     calibration.stick_right.y_max, calibration.stick_right.y_center_min,
-	                     calibration.stick_right.y_center_max);
+	                     calibration.stick_right.y_center_max, travel_percent);
 	report->trigger_left =
 	    trigger_to_report(averaged[ANALOG_TRIGGER_LEFT], &calibration.trigger_left);
 	report->trigger_right =

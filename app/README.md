@@ -73,6 +73,9 @@ Build the Ibex target:
 make app-ibex
 ```
 
+`make app-ibex` also reads `ibex.local.conf` at the repository root.
+For example, `CONFIG_IBEX_STICK_MARGIN_PERCENT=3` in that file makes 3% the fallback even after the controller's CFW settings are erased.
+
 Both builds produce board-specific `.fw` containers for the OTA updater.
 Ibex links at `0x08000` and also supports the Valve bootloader.
 The micro:bit links at `0x00000` and also produces a `.hex` for SWD/DAPLink.
@@ -192,6 +195,10 @@ radio esb_bond <slot:0|1> <proteus_uuid> <ibex_uuid> [serial]
 ```
 
 `reboot_isp` is Ibex-only. It writes the flag words used by Valve's ISP reboot path and then performs a reboot.
+
+On Ibex, `settings stick_margin` shows the active stick outer margin and the build default.
+`settings stick_margin <0..99>` saves a percentage for both sticks.
+`settings stick_margin default` clears the override and restores the build default.
 
 The Ibex FSC board carries a Cirque Olympus (Gen6, QFN64). U1 is marked
 `6G10A3`. In normal touch mode, `olympus reg mdb 0x4100040c 4` returned

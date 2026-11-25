@@ -107,9 +107,13 @@ SC26RE_BUILD_CONF := $(ZEPHYR_WORKSPACE)/sc26re-build.conf
 IBEX_CUSTOM_FW := $(IBEX_APP_BUILD_DIR)/IBEX_CUSTOM_$(SC26RE_BUILD_ID).fw
 MICROBIT_CUSTOM_FW := $(MICROBIT_APP_BUILD_DIR)/MICROBIT_CUSTOM_$(SC26RE_BUILD_ID).fw
 MICROBIT_CONF_FILES := ble.conf;esb.conf;ota.conf;$(SC26RE_BUILD_CONF)
+IBEX_LOCAL_CONF ?= $(wildcard $(CURDIR)/ibex.local.conf)
 IBEX_CONF_FILES := $(if $(filter 1 yes true,$(BLE)),ble.conf;)esb.conf;ota.conf
 ifneq ($(filter 1 yes true,$(CDC_DIAG)),)
 IBEX_CONF_FILES := $(IBEX_CONF_FILES);ibex-cdc-diag.conf
+endif
+ifneq ($(IBEX_LOCAL_CONF),)
+IBEX_CONF_FILES := $(IBEX_CONF_FILES);$(abspath $(IBEX_LOCAL_CONF))
 endif
 IBEX_CONF_FILES := $(IBEX_CONF_FILES);$(SC26RE_BUILD_CONF)
 IBEX_BL_PORT ?=

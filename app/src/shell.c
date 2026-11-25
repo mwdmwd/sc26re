@@ -10,6 +10,7 @@
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
+#include "analog.h"
 #include "battery.h"
 #include "controller.h"
 #include "esb_backend.h"
@@ -454,6 +455,40 @@ static int cmd_settings_defaults(const struct shell *shell, size_t argc, char **
 	shell_print(shell, "Ibex runtime settings reset to defaults");
 	return 0;
 }
+
+#if CONFIG_IBEX_ANALOG_INPUTS
+static int cmd_settings_stick_margin(const struct shell *shell, size_t argc, char **argv)
+{
+	if(argc == 2)
+	{
+		uint8_t percent;
+		const uint8_t *override = NULL;
+		int err = 0;
+
+		if(strcmp(argv[1], "default") != 0)
+		{
+			unsigned long parsed = shell_strtoul(argv[1], 10, &err);
+
+			if(err || parsed >= 100)
+			{
+				shell_error(shell, "Expected a percentage from 0 to 99 or 'default'");
+				return -EINVAL;
+			}
+			percent = (uint8_t)parsed;
+			override = &percent;
+		}
+		err = analog_stick_margin_save(override);
+		if(err)
+		{
+			shell_error(shell, "Failed to save stick margin (%d)", err);
+			return err;
+		}
+	}
+	shell_print(shell, "Stick outer margin %u%% (build default %u%%)", analog_stick_margin_get(),
+	            CONFIG_IBEX_STICK_MARGIN_PERCENT);
+	return 0;
+}
+#endif
 
 static int parse_haptics_channels(const struct shell *shell, size_t argc, char **argv,
                                   uint8_t *channels)
@@ -998,6 +1033,10 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
     sub_settings, SHELL_CMD_ARG(get, NULL, "Get Ibex runtime setting <id>", cmd_settings_get, 2, 0),
     SHELL_CMD_ARG(set, NULL, "Set Ibex runtime setting <id> <value>", cmd_settings_set, 3, 0),
     SHELL_CMD(defaults, NULL, "Reset Ibex runtime settings to defaults", cmd_settings_defaults),
+#if CONFIG_IBEX_ANALOG_INPUTS
+    SHELL_CMD_ARG(stick_margin, NULL, "Get or save stick outer margin [0..99|default]",
+                  cmd_settings_stick_margin, 1, 1),
+#endif
     SHELL_SUBCMD_SET_END);
 
 SHELL_STATIC_SUBCMD_SET_CREATE(

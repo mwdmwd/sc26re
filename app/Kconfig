@@ -117,6 +117,15 @@ config IBEX_ANALOG_INPUTS
 	help
 	  Scan the six Ibex SAADC channels and include them in HID reports.
 
+config IBEX_STICK_MARGIN_PERCENT
+	int "Default stick outer margin (%)"
+	depends on IBEX_ANALOG_INPUTS
+	range 0 99
+	default 10
+	help
+	  Percentage of each calibrated half-axis reserved for full scale.
+	  Valve uses 10 percent.
+
 config IBEX_OLYMPUS
 	bool "Include Ibex Olympus touchpads"
 	default y if BOARD_STEAM_CONTROLLER_IBEX
