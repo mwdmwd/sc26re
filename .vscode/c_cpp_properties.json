@@ -3,15 +3,23 @@
         {
             "name": "Zephyr",
             "includePath": [
-                "${workspaceFolder}/**"
+                "${workspaceFolder}/app/src",
+                "${workspaceFolder}/zephyr/zephyr/include",
+                "${workspaceFolder}/zephyr/build-app-ibex/zephyr/include/generated"
             ],
             "forcedInclude": [
-                "${workspaceFolder}/zephyr/build-app-ibex/app/zephyr/include/generated/zephyr/autoconf.h"
+                "${workspaceFolder}/zephyr/build-app-ibex/zephyr/include/generated/zephyr/autoconf.h"
             ],
             "defines": [],
             "compileCommands": [
-                "${workspaceFolder}/zephyr/build-app-ibex/app/compile_commands.json"
-            ]
+                "${workspaceFolder}/zephyr/build-app-ibex/compile_commands.json"
+            ],
+            "browse": {
+                "path": [
+                    "${workspaceFolder}/app",
+                    "${workspaceFolder}/bootstub"
+                ]
+            }
         }
     ],
     "version": 4

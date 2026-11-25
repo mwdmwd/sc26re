@@ -1,4 +1,8 @@
 {
+	"C_Cpp.files.exclude": {
+		"**/syscalls_links": true
+	},
+	"cmake.ignoreCMakeListsMissing": true,
 	"git.autoRepositoryDetection": false,
 	"search.useIgnoreFiles": false,
 }
