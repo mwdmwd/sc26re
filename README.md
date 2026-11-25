@@ -42,7 +42,7 @@ Stock firmware parity target: `IBEX_FW_6A628345.fw`
 - [x] Buttons
   - [x] GreenPAK buttons
   - [x] Grip sense
-  - [ ] Per-input debounce (including B-button repeated-press fix)
+  - [x] Independent 16 ms debounce for Ibex GPIO buttons, including B
 - [ ] Power
   - [x] Power-button long-hold system-off path
   - [x] Sleep mode

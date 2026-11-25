@@ -20,6 +20,7 @@
 LOG_MODULE_REGISTER(hardware);
 
 #define HARDWARE_REPORT_POLL_MS 4
+#define BUTTON_DEBOUNCE_MS (IS_ENABLED(CONFIG_BOARD_STEAM_CONTROLLER_IBEX) ? 16 : 0)
 
 struct hardware_button
 {
@@ -94,6 +95,9 @@ static const struct hardware_button buttons[] = {
 #endif
 };
 static struct gpio_callback button_callbacks[ARRAY_SIZE(buttons)];
+K_MUTEX_DEFINE(button_scan_mutex);
+static int64_t button_unlock_ticks[ARRAY_SIZE(buttons)];
+static uint32_t stable_buttons;
 K_SEM_DEFINE(input_changed, 0, 1);
 static uint8_t imu_scan_error_logs;
 
@@ -108,16 +112,33 @@ static void button_changed(const struct device *port, struct gpio_callback *call
 
 uint32_t hardware_read_buttons(void)
 {
-	uint32_t pressed = 0;
+	uint32_t pressed;
+	int64_t now;
 
+	k_mutex_lock(&button_scan_mutex, K_FOREVER);
+	now = k_uptime_ticks();
 	for(size_t i = 0; i < ARRAY_SIZE(buttons); ++i)
 	{
-		if(gpio_pin_get_dt(&buttons[i].gpio) > 0)
+		if(now < button_unlock_ticks[i])
 		{
-			pressed |= buttons[i].report_mask;
+			continue;
+		}
+		uint32_t mask = buttons[i].report_mask;
+		bool was_pressed = (stable_buttons & mask) != 0U;
+		int level = gpio_pin_get_dt(&buttons[i].gpio);
+
+		if(level < 0)
+		{
+			continue;
+		}
+		if((level != 0) != was_pressed)
+		{
+			stable_buttons ^= mask;
+			button_unlock_ticks[i] = now + k_ms_to_ticks_ceil64(BUTTON_DEBOUNCE_MS);
 		}
 	}
-
+	pressed = stable_buttons;
+	k_mutex_unlock(&button_scan_mutex);
 	return pressed;
 }
 
