@@ -570,7 +570,7 @@ def hid_exchange(
         if allow_disconnect and not expect_response and written == -1:
             return None
         raise ToolError(
-            f"ERROR: HID feature report 0x{opcode:02x} short write: " f"{written!r}/{len(report)}"
+            f"ERROR: HID feature report 0x{opcode:02x} short write: {written!r}/{len(report)}"
         )
     if not expect_response:
         return None
@@ -1161,6 +1161,7 @@ class BootloaderConnection:
 
     def write(self, data: bytes) -> int:
         import serial
+
         try:
             if self.deadline is not None:
                 remaining = self.deadline - time.monotonic()
@@ -1204,7 +1205,9 @@ def bootloader_command(
     # FW_BEGIN initializes the loader's write cursor to 0x8000. FW_DATA has
     # no lower-bound check, so sending it first can overwrite the bootloader.
     if message_id in (MESSAGE_FW_DATA, MESSAGE_FW_END) and not started:
-        raise ToolError("ERROR: Firmware data/end requires a successful FW_BEGIN on this connection")
+        raise ToolError(
+            "ERROR: Firmware data/end requires a successful FW_BEGIN on this connection"
+        )
 
     if isinstance(port, BootloaderConnection):
         # Leave the session cleared if an exchange fails or is interrupted:

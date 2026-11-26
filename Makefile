@@ -75,6 +75,8 @@ BOOTSTUB_CFLAGS := \
 	-DAPP_BASE=$(BOOTSTUB_APP_BASE)
 # --
 CLANG_FORMAT ?= clang-format
+RUFF ?= ruff
+RUFF_FORMAT = $(RUFF) format --line-length 100 --config 'include = ["*.py", "*.pyi", "*.ipynb"]'
 HOSTCC ?= cc
 APP_SPDX_LICENSE ?= SPDX-License-Identifier: AGPL-3.0-or-later
 # Flashing and debugging for micro:bit v2
@@ -96,6 +98,7 @@ ZEPHYR_APP_BUILD_PREFIX ?= build-app
 APP_FORMAT_SOURCES = $(shell find "$(ZEPHYR_APP)" -type f \
 	\( -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.hh' -o -name '*.hpp' \) \
 	! -path "$(ZEPHYR_APP)/src/sdl/*" | sort)
+PYTHON_FORMAT_PATHS = $(wildcard *.py) "$(ZEPHYR_APP)" bootstub scripts tests
 IBEX_APP_BUILD_DIR := $(ZEPHYR_WORKSPACE)/$(ZEPHYR_APP_BUILD_PREFIX)-ibex/zephyr
 MICROBIT_APP_BUILD_DIR := $(ZEPHYR_WORKSPACE)/$(ZEPHYR_APP_BUILD_PREFIX)-microbit/zephyr
 MICROBIT_APP_HEX := $(MICROBIT_APP_BUILD_DIR)/zephyr.hex
@@ -124,9 +127,11 @@ all: help
 
 .PHONY: format
 format: app-license-check app-format
+	$(RUFF_FORMAT) $(PYTHON_FORMAT_PATHS)
 
 .PHONY: format-check
 format-check: app-license-check app-format-check
+	$(RUFF_FORMAT) --check $(PYTHON_FORMAT_PATHS)
 
 .PHONY: app-license-check
 app-license-check:
@@ -520,8 +525,8 @@ help:
 		'make app-clean-ibex                 remove the Ibex app build directory' \
 		'' \
 		'App maintenance:' \
-		'make format                         clang-format app C sources in place' \
-		'make format-check                   verify app C sources match app/.clang-format' \
+		'make format                         format app C and Python sources' \
+		'make format-check                   check C and Python formatting' \
 		'make test                           run host-side unit tests' \
 		'make zephyr-sdk-arm-install         install Zephyr SDK 1.0.1 under sdk/' \
 		'' \

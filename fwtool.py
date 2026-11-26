@@ -24,7 +24,7 @@ def parse_one(path: Path, extract: bool):
     magic, payload_len, crc = words[:3]
     payload = b[32:]
 
-    actual_crc = zlib.crc32(payload) & 0xffffffff
+    actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
     print(f"== {path.name} ==")
     print(f"type:        {BOARD_NAMES.get(magic, 'unknown!')}")
     print(f"magic:       {magic:#10x}")
@@ -41,7 +41,7 @@ def parse_one(path: Path, extract: bool):
     if len(suffix) == 8 and all(c in "0123456789abcdefABCDEF" for c in suffix):
         ts = int(suffix, 16)
         if ts >> 16 == 0xF055:
-            print(f"CFW revision: {ts & 0xffff}")
+            print(f"CFW revision: {ts & 0xFFFF}")
         else:
             print(f"suffix time: {datetime.datetime.fromtimestamp(ts, datetime.UTC).isoformat()}")
 
