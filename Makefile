@@ -521,8 +521,8 @@ help:
 		'make app-ibex-ota                   flash it over ESB/USB (requires IBEX_SERIAL)' \
 		'make app-ibex BLE=0                 build Ibex app without Bluetooth' \
 		'make app-ibex CDC_DIAG=1            build Ibex app with USB CDC only, no USB HID' \
-		'make app-ibex-flash IBEX_SERIAL=... build and flash a stock-runtime genuine Ibex' \
-		'make app-ibex-bl-flash IBEX_BL_PORT=/dev/ttyACM0  build and flash genuine Ibex' \
+		'make app-ibex-flash                 build and flash a stock-runtime genuine Ibex (requires IBEX_SERIAL)' \
+		'make app-ibex-bl-flash              build and flash to an Ibex in the bootloader (requires IBEX_BL_PORT)' \
 		'make PRISTINE=1 app-ibex            force a pristine Ibex Zephyr rebuild' \
 		'make app-clean                      remove micro:bit and Ibex app build directories' \
 		'make app-clean-microbit             remove the micro:bit app build directory' \
