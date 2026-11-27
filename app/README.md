@@ -35,6 +35,9 @@ then press Steam to power the controller on.
 
 Development target using Zephyr's in-tree BBC micro:bit v2 board, plus a small app overlay. It is useful for exercising the ESB/Bluetooth HID, shell (though over direct UART instead of CDC-ACM) etc without involving Ibex hardware.
 
+The micro:bit serial is `FMBIT` followed by eight hex digits derived from the chip ID.
+The PCB serial uses `MXAMB` with the same suffix.
+
 ## Building
 
 The repository uses upstream Zephyr 4.4.1. If you don't have a

@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <zephyr/drivers/hwinfo.h>
 #include <zephyr/init.h>
+#include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
 
 #include "valve_identity.h"
@@ -16,7 +17,6 @@
 
 static char unit_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE + 1];
 static char board_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE + 1];
-static char synthetic_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE + 1];
 static const char *unit = VALVE_IDENTITY_SERIAL_PLACEHOLDER;
 static const char *board = VALVE_IDENTITY_SERIAL_PLACEHOLDER;
 static uint32_t hardware_id = UINT32_MAX;
@@ -60,36 +60,29 @@ static uint32_t fnv1a32(const uint8_t *data, size_t len)
 	return hash;
 }
 
-static void format_non_ibex_serial(uint32_t hash)
-{
-	static const char hex[] = "0123456789ABCDEF";
-
-	memcpy(synthetic_serial, "MBIT0", 5);
-	for(size_t i = 0; i < 8; ++i)
-	{
-		synthetic_serial[5 + i] = hex[(hash >> ((7 - i) * 4)) & 0xf];
-	}
-	synthetic_serial[VALVE_IDENTITY_SERIAL_TEXT_SIZE] = '\0';
-}
-
-static const char *non_ibex_serial(void)
+static void init_non_ibex_serials(void)
 {
 	uint8_t id[16];
 	ssize_t id_len;
+	uint32_t hash;
 
 	if(!IS_ENABLED(CONFIG_HWINFO))
 	{
-		return VALVE_IDENTITY_SERIAL_PLACEHOLDER;
+		return;
 	}
 
 	id_len = hwinfo_get_device_id(id, sizeof(id));
 	if(id_len <= 0)
 	{
-		return VALVE_IDENTITY_SERIAL_PLACEHOLDER;
+		return;
 	}
 
-	format_non_ibex_serial(fnv1a32(id, (size_t)id_len));
-	return synthetic_serial;
+	/* Steam checks for F on Ibex unit serials and accepts MXA for the PCB. */
+	hash = fnv1a32(id, (size_t)id_len);
+	snprintk(unit_serial, sizeof(unit_serial), "FMBIT%08X", hash);
+	snprintk(board_serial, sizeof(board_serial), "MXAMB%08X", hash);
+	unit = unit_serial;
+	board = board_serial;
 }
 
 static int valve_identity_init(void)
@@ -107,8 +100,7 @@ static int valve_identity_init(void)
 	}
 	else
 	{
-		unit = non_ibex_serial();
-		board = unit;
+		init_non_ibex_serials();
 	}
 	return 0;
 }
