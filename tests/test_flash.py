@@ -750,6 +750,50 @@ class OtaProtocolTests(unittest.TestCase):
 
 
 class DeviceSelectionTests(unittest.TestCase):
+    def test_puck_lists_each_live_esb_slot(self) -> None:
+        attrs = {"product_id": flash.PID_TRITON_USB, "hw_id": 0x49}
+        slots = {
+            b"slot0": (None, attrs),
+            b"slot1": None,
+            b"slot2": ("microbit", attrs),
+        }
+        entries = [
+            {
+                "path": path,
+                "interface_number": i,
+                "release_number": 2,
+                "serial_number": "puck",
+                "usage_page": 0xFF00,
+                "usage": 1,
+            }
+            for i, path in enumerate(slots, start=2)
+        ]
+        entries.append({**entries[-1], "usage": 2})
+        hid = mock.Mock()
+        hid.enumerate.side_effect = lambda vid, pid: entries if pid == flash.PID_PROTEUS_USB else []
+        with (
+            mock.patch.dict("sys.modules", hid=hid),
+            mock.patch.object(flash, "read_hid_string", return_value="puck"),
+            mock.patch.object(flash, "read_hid_numeric", return_value={}),
+            mock.patch.object(flash, "read_paired_esb_controller", side_effect=slots.__getitem__),
+        ):
+            devices = flash.enumerate_hid_devices()
+        self.assertEqual(
+            [(d.serial_number, d.hid_path) for d in devices],
+            [("puck", b"slot0"), (None, b"slot0"), ("microbit", b"slot2")],
+        )
+
+    def test_esb_slot_retries_missing_serial_after_identification(self) -> None:
+        attrs = {"product_id": flash.PID_TRITON_USB}
+        for serial in ("ibex", None):
+            with (
+                self.subTest(serial=serial),
+                mock.patch.object(flash, "open_hid_device"),
+                mock.patch.object(flash, "read_hid_string", side_effect=[None, serial]),
+                mock.patch.object(flash, "read_hid_numeric", return_value=attrs),
+            ):
+                self.assertEqual(flash.read_paired_esb_controller(b"slot0"), (serial, attrs))
+
     def test_unprovisioned_bootloader_selection_never_opens_a_port(self) -> None:
         with (
             mock.patch.object(flash, "list_bootloader_ports") as ports,

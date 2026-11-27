@@ -919,6 +919,7 @@ def enumerate_hid_devices(*, info_only: bool = False, verbose: bool = False) -> 
                     raise ToolError("Could not query device")
                 continue
             if type_id in (TYPE_PROTEUS_USB, TYPE_NEREID_USB):
+                # Each controller slot has its own HID path on the puck.
                 for entry in group:
                     paired = read_paired_esb_controller(entry["path"])
                     if paired is not None:
@@ -933,7 +934,6 @@ def enumerate_hid_devices(*, info_only: bool = False, verbose: bool = False) -> 
                                 hid_path=entry["path"],
                             )
                         )
-                        break
     return devices
 
 
@@ -948,18 +948,17 @@ def read_paired_esb_controller(
     handle = None
     try:
         handle = open_hid_device(path)
-        serial: str | None = None
+        serial = read_runtime_serial(handle, 0xAE, 0x01)
         attrs: dict[str, int] | None = None
-        try:
-            serial = read_hid_string(handle, 0xAE, 0x01, 1)
-        except Exception:
-            pass
         try:
             candidate = read_hid_numeric(handle, 0x83, 0x01)
             if candidate.get("product_id") == PID_TRITON_USB:
                 attrs = candidate
         except Exception:
             pass
+        if serial is None and attrs is not None:
+            # The controller may have connected between the two queries.
+            serial = read_runtime_serial(handle, 0xAE, 0x01)
         if serial is not None or attrs is not None:
             return (serial, attrs)
     except Exception:
